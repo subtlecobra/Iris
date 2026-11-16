@@ -72,7 +72,7 @@ const PCAP_MIN_PAGES: usize = 2048;
 const STATS_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
-#[command(about = "Relays a game client to a hub and a shard and rewrites chosen messages")]
+#[command(version, about = "Relays a game client to a hub and a shard and rewrites chosen messages")]
 struct Args {
     /// The address to listen on for the client's shard channel.
     #[arg(long, default_value = "127.0.0.1:40091", env = "IRIS_LISTEN")]
