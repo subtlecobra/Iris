@@ -1,0 +1,938 @@
+//! Iris: a man-in-the-middle for the game's hub and shard channels, to try a change of what the shard sends (or the
+//! client does) without changing the shard.
+//!
+//! The shard channel: it stands in the Nub key exchange — the connect request and ack carry the public keys in plaintext, so
+//! it swaps in its own and keeps one key set per side. Every encrypted packet is opened, its messages are put through the
+//! rules (`rules.rs`), and it is sealed again for the other side. No key log and no memory scan is needed, and it works for
+//! the real client. Packets keep their sequence numbers, so acknowledgements and resends pass through
+//! untouched; a message split over packets cannot be rewritten (it is passed as it is and noted in the log).
+//!
+//! The hub channel (`hub.rs`): it relays the game's TLS hub connection to the real hub and rewrites the join
+//! (`smsg_do_join_instance`) to name the proxy's own shard-channel address, remembering the shard the hub actually named so
+//! the UDP side can reach it.
+
+mod curve;
+mod endpoint;
+mod hub;
+mod hub_messages;
+mod nub;
+mod pcap;
+mod rules;
+mod wire;
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use crate::{
+    curve::{KeyPair, Point, KEY_LEN},
+    nub::{
+        derive_key, packet_crc, plaintext_body, Keys, CONNECT_ACK, CONNECT_REQUEST, DISCONNECT,
+        DISCONNECT_ACK, FLAG_COMPRESSED, FLAG_ENCRYPTED, FLAG_PLAINTEXT, HEADER_LEN, MAGIC,
+        MAX_BODY, PING, PONG, REPLICATION_ACK, REPLICATION_DATA,
+    },
+    wire::Reader,
+};
+use clap::Parser;
+use pcap::{Flow as PcapFlow, Pcap, Transport};
+use rules::{split, to_hex, Direction, Rules};
+use tokio::{net::UdpSocket, sync::Mutex};
+
+const KEYS_PER_SIDE: usize = 3;
+/// `[u32 0][u32 sequence][u32 last sequence]` in front of the messages of a ReplicationData packet.
+const REPLICATION_HEADER_LEN: usize = 12;
+const REQUEST_MAGIC_NORMAL: u32 = 0xdd3a_1ee5;
+const REQUEST_MAGIC_EXTENDED: u32 = 0x794f_de53;
+/// The extended request carries a 16-byte value after its service id.
+const EXTENDED_VALUE_LEN: usize = 16;
+const DATAGRAM_MAX: usize = 4096;
+const RULES_RELOAD: Duration = Duration::from_secs(1);
+/// How many of a TCP client's first bytes the debug log shows, and how long it waits for them.
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_PER_HOUR: u64 = 3_600;
+const SECONDS_PER_DAY: u64 = 86_400;
+const FIRST_BYTES_LEN: usize = 64;
+/// How much of the first bytes is looked at to describe a TLS ClientHello.
+const HELLO_PEEK_LEN: usize = 1024;
+const FIRST_BYTES_WAIT: Duration = Duration::from_secs(2);
+const LOG_PREVIEW_BYTES: usize = 48;
+const SESSION_IDLE: Duration = Duration::from_secs(120);
+/// The page size the pcap's write threshold counts in.
+const PAGE_SIZE: usize = 4096;
+/// The default number of pages of records the pcap collects before it writes them.
+const PCAP_MIN_PAGES: usize = 2048;
+/// How often the traffic totals are printed.
+const STATS_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Parser)]
+#[command(about = "Relays a game client to a hub and a shard and rewrites chosen messages")]
+struct Args {
+    /// The address to listen on for the client's shard channel.
+    #[arg(long, default_value = "127.0.0.1:40091", env = "IRIS_LISTEN")]
+    listen: SocketAddr,
+    /// The shard's UDP address (`host:port`), for when no join has come through the hub yet.
+    #[arg(long, env = "IRIS_SHARD")]
+    shard: Option<String>,
+    /// The hub to relay the game's hub connection to (`host:port`).
+    #[arg(long, env = "IRIS_HUB")]
+    hub: Option<String>,
+    /// An address to listen on for the game's hub connection; repeat it to listen on several (IPv4 and IPv6). The first
+    /// is the one the endpoint's assignment names to the game.
+    #[arg(
+        long,
+        default_value = "127.0.0.1:8000",
+        env = "IRIS_HUB_LISTEN",
+        value_delimiter = ','
+    )]
+    hub_listen: Vec<SocketAddr>,
+    /// The endpoint (gRPC) to relay the game's endpoint connection to (`host:port`).
+    #[arg(long, env = "IRIS_ENDPOINT")]
+    endpoint: Option<String>,
+    /// An address to listen on for the game's endpoint (gRPC) connection; repeat it to listen on several.
+    #[arg(
+        long,
+        default_value = "127.0.0.1:8443",
+        env = "IRIS_ENDPOINT_LISTEN",
+        value_delimiter = ','
+    )]
+    endpoint_listen: Vec<SocketAddr>,
+    /// The certificate (and its chain) the hub connection towards the game uses.
+    #[arg(long, env = "IRIS_CERT")]
+    cert: Option<PathBuf>,
+    /// The private key for `--cert`.
+    #[arg(long, env = "IRIS_KEY")]
+    key: Option<PathBuf>,
+    /// A certificate the proxy trusts when it connects out — the hub's self-signed certificate and any CA — repeatable.
+    #[arg(long, env = "IRIS_CA")]
+    ca: Vec<PathBuf>,
+    /// The rules file (JSON), reloaded when it changes.
+    #[arg(long, env = "IRIS_RULES")]
+    rules: Option<PathBuf>,
+    /// Write every message seen to this file, one line each.
+    #[arg(long, env = "IRIS_LOG")]
+    log: Option<PathBuf>,
+    /// Write the whole payload of each message to the log instead of its first bytes.
+    #[arg(long)]
+    full: bool,
+    /// Verbose per-connection and per-packet debug lines, both directions.
+    #[arg(long, env = "IRIS_DEBUG")]
+    debug: bool,
+    /// Write the decrypted protocol messages to this pcap file (one record per hub Envelope and per shard packet: its 8-byte header and plain body).
+    /// A path ending in `.zst` is written as zstd frames, one per write (see `--pcap-min-pages`), readable while the proxy runs.
+    #[arg(long, default_value = "iris.pcap", env = "IRIS_PCAP")]
+    pcap: PathBuf,
+    /// Do not write the pcap.
+    #[arg(long)]
+    no_pcap: bool,
+    /// The pcap is written to disk once this many pages (of 4096 bytes) of records are waiting, and when the proxy stops
+    /// (SIGINT or SIGTERM). 0 writes every record as it comes, to follow the file live. With a `.zst` pcap each write is one
+    /// compressed frame, so a small value costs compression ratio.
+    #[arg(long, default_value_t = PCAP_MIN_PAGES, env = "IRIS_PCAP_MIN_PAGES")]
+    pcap_min_pages: usize,
+}
+
+/// One client's two legs.
+struct Session {
+    upstream: Arc<UdpSocket>,
+    /// Our keys towards the shard (we are its client) and the keys we gave the shard's public ones.
+    pairs: Vec<KeyPair>,
+    /// Towards the client (we are the shard).
+    toward_client: Option<Keys>,
+    toward_shard: Option<Keys>,
+    /// The connect request we sent the shard, and the ack we gave the client.
+    request: Vec<u8>,
+    ack: Option<Vec<u8>>,
+    client_keys: Vec<Point>,
+    /// This session's flow in the combined pcap (0 when there is none).
+    pcap_port: PcapFlow,
+}
+
+/// Totals of what went through the proxy since the last stats line.
+#[derive(Default)]
+pub struct Stats {
+    pub hub_frames: AtomicU64,
+    pub hub_bytes: AtomicU64,
+    pub endpoint_calls: AtomicU64,
+    pub shard_packets: AtomicU64,
+    pub shard_bytes: AtomicU64,
+    pub messages: AtomicU64,
+}
+
+impl Stats {
+    pub fn add(counter: &AtomicU64, amount: usize) {
+        counter.fetch_add(amount as u64, Ordering::Relaxed);
+    }
+
+    /// The totals since the last call, as one line, and back to zero.
+    fn take(&self) -> String {
+        let read = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+        format!(
+            "stats {}s: hub {} frames {} bytes, endpoint {} calls, shard {} packets {} bytes, {} messages",
+            STATS_EVERY.as_secs(),
+            read(&self.hub_frames),
+            read(&self.hub_bytes),
+            read(&self.endpoint_calls),
+            read(&self.shard_packets),
+            read(&self.shard_bytes),
+            read(&self.messages)
+        )
+    }
+}
+
+struct Shared {
+    stats: Stats,
+    listener: Arc<UdpSocket>,
+    listen: SocketAddr,
+    /// The shard the hub last named, as `host:port`; the UDP proxy's upstream while there is one.
+    shard: Mutex<Option<String>>,
+    /// The `--shard` fallback, for when no join has come through the hub yet.
+    fallback: Option<String>,
+    sessions: Mutex<HashMap<SocketAddr, Arc<Mutex<Session>>>>,
+    rules: Mutex<Rules>,
+    log: Mutex<Option<tokio::fs::File>>,
+    full: bool,
+    /// Set with `--debug`: the verbose per-connection and per-packet lines.
+    debug: bool,
+    /// The combined pcap of decrypted protocol messages, when one is being written.
+    pcap: Option<Arc<Pcap>>,
+    /// Messages rules made for each side, waiting for that side's next packet.
+    queued_to_client: Mutex<Vec<Vec<u8>>>,
+    queued_to_server: Mutex<Vec<Vec<u8>>>,
+}
+
+/// The body of a connect request cut at its three public keys: what is before them, and the keys.
+fn request_parts(body: &[u8]) -> Option<(usize, Vec<Point>)> {
+    let mut reader = Reader::new(body);
+    let magic = reader.u32()?;
+    let session = usize::try_from(reader.varint()?).ok()?;
+    reader.take(session)?;
+    match magic {
+        REQUEST_MAGIC_NORMAL => {}
+        REQUEST_MAGIC_EXTENDED => {
+            let service = usize::try_from(reader.varint()?).ok()?;
+            reader.take(service)?;
+            reader.take(EXTENDED_VALUE_LEN)?;
+        }
+        _ => return None,
+    }
+    let start = reader.at;
+    let keys = (0..KEYS_PER_SIDE)
+        .map(|_| Point::parse(reader.take(KEY_LEN)?))
+        .collect::<Option<Vec<_>>>()?;
+    Some((start, keys))
+}
+
+/// The name of a protocol packet type, for the debug log.
+fn packet_type(byte: u8) -> &'static str {
+    match byte {
+        CONNECT_REQUEST => "connect-request",
+        CONNECT_ACK => "connect-ack",
+        PING => "ping",
+        PONG => "pong",
+        DISCONNECT => "disconnect",
+        DISCONNECT_ACK => "disconnect-ack",
+        REPLICATION_DATA => "replication-data",
+        REPLICATION_ACK => "replication-ack",
+        _ => "unknown",
+    }
+}
+
+/// The time of day (UTC) with milliseconds, to start every log line.
+fn clock() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = now.as_secs() % SECONDS_PER_DAY;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}Z",
+        seconds / SECONDS_PER_HOUR,
+        seconds % SECONDS_PER_HOUR / SECONDS_PER_MINUTE,
+        seconds % SECONDS_PER_MINUTE,
+        now.subsec_millis()
+    )
+}
+
+fn plaintext_with_header(header: &[u8], body: &[u8]) -> Vec<u8> {
+    [header, body, &packet_crc(header, body).to_le_bytes()].concat()
+}
+
+impl Shared {
+    async fn note(&self, line: String) {
+        self.emit(line).await;
+    }
+
+    /// A verbose line, shown only when `--debug` is set.
+    async fn debug(&self, line: impl FnOnce() -> String) {
+        if self.debug {
+            self.emit(line()).await;
+        }
+    }
+
+    /// The first bytes a new TCP client sent, for the debug log: only with `--debug`, and giving up after
+    /// `FIRST_BYTES_WAIT` so a client that says nothing does not hold the connection back.
+    pub async fn debug_first_bytes(
+        &self,
+        label: &str,
+        peer: SocketAddr,
+        socket: &tokio::net::TcpStream,
+    ) {
+        if !self.debug {
+            return;
+        }
+        let mut first = [0u8; HELLO_PEEK_LEN];
+        match tokio::time::timeout(FIRST_BYTES_WAIT, socket.peek(&mut first)).await {
+            Ok(Ok(0)) => {
+                self.debug(|| format!("{label} {peer}: the client closed before sending anything"))
+                    .await
+            }
+            Ok(Ok(count)) => {
+                let shown = count.min(FIRST_BYTES_LEN);
+                self.debug(|| {
+                    format!(
+                        "{label} {peer}: first {count} bytes: {}",
+                        rules::to_hex(&first[..shown])
+                    )
+                })
+                .await;
+                if let Some(hello) = hub::describe_client_hello(&first[..count]) {
+                    self.debug(|| format!("{label} {peer}: {hello}")).await;
+                }
+            }
+            Ok(Err(error)) => {
+                self.debug(|| format!("{label} {peer}: peek: {error}"))
+                    .await
+            }
+            Err(_) => {
+                self.debug(|| format!("{label} {peer}: nothing received in {FIRST_BYTES_WAIT:?}"))
+                    .await
+            }
+        }
+    }
+
+    /// A line for every message seen: always in the `--log` file, on the console only with `--debug`.
+    async fn message(&self, line: String) {
+        self.write(line, self.debug).await;
+    }
+
+    async fn emit(&self, line: String) {
+        self.write(line, true).await;
+    }
+
+    async fn write(&self, line: String, console: bool) {
+        let line = format!("{} {line}", clock());
+        if console {
+            println!("{line}");
+        }
+        if let Some(file) = self.log.lock().await.as_mut() {
+            use tokio::io::AsyncWriteExt;
+            let _ = file.write_all(format!("{line}\n").as_bytes()).await;
+        }
+    }
+
+    /// A fresh flow in the combined pcap for a new connection from the proxy's `local` address to the real `server`, or 0
+    /// when there is none.
+    pub async fn pcap_connection(
+        &self,
+        local: SocketAddr,
+        server: SocketAddr,
+        transport: Transport,
+    ) -> PcapFlow {
+        match &self.pcap {
+            Some(pcap) => pcap.connection(local, server, transport).await,
+            None => 0,
+        }
+    }
+
+    /// `stream` (the proxy's side of a connection to the real server) recording everything under its TLS layer into the
+    /// pcap on `flow`.
+    pub fn pcap_tap<S>(&self, stream: S, flow: PcapFlow) -> pcap::Tap<S> {
+        pcap::Tap::new(stream, self.pcap.clone(), flow)
+    }
+
+    /// The end of a pcap connection (a TCP one closes with its FINs); nothing when there is none.
+    pub async fn pcap_close(&self, port: PcapFlow) {
+        if port == 0 {
+            return;
+        }
+        if let Some(pcap) = &self.pcap {
+            pcap.close(port).await;
+        }
+    }
+
+    /// One record in the combined pcap for a shard packet: its 8-byte header (the flags without compressed and
+    /// encrypted, as the body is plain now) and then the plain `body`, when `port` names a connection and there is a pcap.
+    async fn pcap_write(&self, port: PcapFlow, to_client: bool, packet: &[u8], body: &[u8]) {
+        if port == 0 {
+            return;
+        }
+        if let Some(pcap) = &self.pcap {
+            let mut header: [u8; HEADER_LEN] = packet[..HEADER_LEN].try_into().unwrap_or_default();
+            header[2] &= !(FLAG_COMPRESSED | FLAG_ENCRYPTED);
+            pcap.write(port, to_client, &[&header[..], body].concat())
+                .await;
+        }
+    }
+
+    /// The shard the hub proxy last saw a join name, or the `--shard` fallback while there is none.
+    async fn shard_address(&self) -> Result<String, String> {
+        self.shard.lock().await.clone().or_else(|| self.fallback.clone()).ok_or_else(|| {
+            "no shard address yet: waiting for the hub's smsg_do_join_instance (or pass --shard)".into()
+        })
+    }
+
+    /// Remembers the shard a join named, for the UDP proxy's upstream.
+    async fn set_shard(&self, address: String) {
+        *self.shard.lock().await = Some(address.clone());
+        self.note(format!("shard address {address}")).await;
+    }
+
+    async fn session_for(
+        self: &Arc<Self>,
+        client: SocketAddr,
+    ) -> Result<Arc<Mutex<Session>>, String> {
+        let shard = self.shard_address().await?;
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get(&client) {
+            return Ok(session.clone());
+        }
+        let upstream = connect_udp_preferring_ipv6(&shard).await?;
+        // The pcap's server side is the shard's real address, as resolved by the connect, from the local address the system chose for it.
+        let pcap_port = match (upstream.local_addr(), upstream.peer_addr()) {
+            (Ok(local), Ok(real)) => self.pcap_connection(local, real, Transport::Udp).await,
+            _ => 0,
+        };
+        let session = Arc::new(Mutex::new(Session {
+            upstream: Arc::new(upstream),
+            pairs: (0..KEYS_PER_SIDE).map(|_| KeyPair::generate()).collect(),
+            toward_client: None,
+            toward_shard: None,
+            request: Vec::new(),
+            ack: None,
+            client_keys: Vec::new(),
+            pcap_port,
+        }));
+        sessions.insert(client, session.clone());
+        let (shared, task_session) = (self.clone(), session.clone());
+        tokio::spawn(async move { shared.from_shard(client, task_session).await });
+        self.note(format!("session for {client}")).await;
+        Ok(session)
+    }
+
+    /// One datagram from the client.
+    async fn from_client(
+        self: &Arc<Self>,
+        client: SocketAddr,
+        packet: &[u8],
+    ) -> Result<(), String> {
+        if packet.len() < HEADER_LEN || packet[0] != MAGIC {
+            self.debug(|| {
+                format!(
+                    "shard {client}: {len} bytes, not a protocol packet, dropped",
+                    len = packet.len()
+                )
+            })
+            .await;
+            return Ok(());
+        }
+        Stats::add(&self.stats.shard_packets, 1);
+        Stats::add(&self.stats.shard_bytes, packet.len());
+        self.debug(|| {
+            format!(
+                "shard {client}: C>S {len} bytes, {ty} flags {flags:#04x}",
+                len = packet.len(),
+                ty = packet_type(packet[1]),
+                flags = packet[2]
+            )
+        })
+        .await;
+        let session = self.session_for(client).await?;
+        let mut session = session.lock().await;
+        let upstream = session.upstream.clone();
+        if packet[1] == CONNECT_REQUEST && packet[2] & FLAG_PLAINTEXT != 0 {
+            let Some(body) = plaintext_body(packet) else {
+                return Ok(());
+            };
+            let Some((start, keys)) = request_parts(body) else {
+                return Err("a connect request we cannot read".into());
+            };
+            if session.request.is_empty() {
+                let mut ours = body[..start].to_vec();
+                for pair in &session.pairs {
+                    ours.extend_from_slice(&pair.public.encode());
+                }
+                ours.extend_from_slice(&body[start + KEY_LEN * KEYS_PER_SIDE..]);
+                session.request = plaintext_with_header(&packet[..HEADER_LEN], &ours);
+                session.client_keys = keys;
+                self.debug(|| format!("shard {client}: connect request, the proxy's {KEYS_PER_SIDE} keys swapped in")).await;
+            }
+            upstream
+                .send(&session.request)
+                .await
+                .map_err(|e| format!("send: {e}"))?;
+            return Ok(());
+        }
+        if packet[2] & FLAG_ENCRYPTED == 0 {
+            if let Some(body) = plaintext_body(packet) {
+                self.pcap_write(session.pcap_port, false, packet, body)
+                    .await;
+            }
+            upstream
+                .send(packet)
+                .await
+                .map_err(|e| format!("send: {e}"))?;
+            return Ok(());
+        }
+        let Some(plain) = session
+            .toward_client
+            .as_ref()
+            .and_then(|keys| keys.open(packet))
+        else {
+            self.note(format!("C>S packet {} bytes did not open", packet.len()))
+                .await;
+            return Ok(());
+        };
+        self.pcap_write(session.pcap_port, false, packet, &plain)
+            .await;
+        let rewritten = self.rewrite(Direction::ToServer, packet, plain).await;
+        if let Some(keys) = session.toward_shard.as_mut() {
+            upstream
+                .send(&keys.seal(rewritten.0, &rewritten.1))
+                .await
+                .map_err(|e| format!("send: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Everything the shard sends to one client.
+    async fn from_shard(self: Arc<Self>, client: SocketAddr, session: Arc<Mutex<Session>>) {
+        let upstream = session.lock().await.upstream.clone();
+        let mut buffer = [0u8; DATAGRAM_MAX];
+        loop {
+            let length = match tokio::time::timeout(SESSION_IDLE, upstream.recv(&mut buffer)).await
+            {
+                Ok(Ok(length)) => length,
+                _ => break,
+            };
+            let packet = &buffer[..length];
+            if let Err(error) = self.shard_packet(client, &session, packet).await {
+                self.note(format!("S>C {error}")).await;
+            }
+        }
+        self.sessions.lock().await.remove(&client);
+        let pcap_port = session.lock().await.pcap_port;
+        self.pcap_close(pcap_port).await;
+        self.note(format!("session for {client} ended")).await;
+    }
+
+    async fn shard_packet(
+        &self,
+        client: SocketAddr,
+        session: &Arc<Mutex<Session>>,
+        packet: &[u8],
+    ) -> Result<(), String> {
+        if packet.len() < HEADER_LEN || packet[0] != MAGIC {
+            self.debug(|| {
+                format!(
+                    "shard {client}: {len} bytes, not a protocol packet, dropped",
+                    len = packet.len()
+                )
+            })
+            .await;
+            return Ok(());
+        }
+        Stats::add(&self.stats.shard_packets, 1);
+        Stats::add(&self.stats.shard_bytes, packet.len());
+        self.debug(|| {
+            format!(
+                "shard {client}: S>C {len} bytes, {ty} flags {flags:#04x}",
+                len = packet.len(),
+                ty = packet_type(packet[1]),
+                flags = packet[2]
+            )
+        })
+        .await;
+        let mut session = session.lock().await;
+        let send = |bytes: Vec<u8>| async move {
+            self.listener
+                .send_to(&bytes, client)
+                .await
+                .map_err(|e| format!("send: {e}"))
+        };
+        if packet[1] == CONNECT_ACK && packet[2] & FLAG_PLAINTEXT != 0 {
+            if session.ack.is_none() {
+                let body = plaintext_body(packet)
+                    .filter(|body| body.len() > KEY_LEN * KEYS_PER_SIDE)
+                    .ok_or("a connect ack we cannot read")?;
+                let mut up = [[0u8; 16]; KEYS_PER_SIDE];
+                let mut down = [[0u8; 16]; KEYS_PER_SIDE];
+                let mut ours = Vec::new();
+                for index in 0..KEYS_PER_SIDE {
+                    let shard = Point::parse(&body[index * KEY_LEN..(index + 1) * KEY_LEN])
+                        .ok_or("the shard's key is not on the curve")?;
+                    up[index] = derive_key(
+                        &session.pairs[index]
+                            .shared_secret(&shard)
+                            .ok_or("no shared secret with the shard")?,
+                    );
+                    let pair = KeyPair::generate();
+                    down[index] = derive_key(
+                        &pair
+                            .shared_secret(&session.client_keys[index])
+                            .ok_or("no shared secret with the client")?,
+                    );
+                    ours.extend_from_slice(&pair.public.encode());
+                }
+                ours.extend_from_slice(&body[KEY_LEN * KEYS_PER_SIDE..]);
+                session.toward_shard = Some(Keys::client(&up));
+                session.toward_client = Some(Keys::server(&down));
+                session.ack = Some(plaintext_with_header(&packet[..HEADER_LEN], &ours));
+                self.note(format!("keys exchanged for {client}")).await;
+            }
+            return send(session.ack.clone().unwrap_or_default())
+                .await
+                .map(drop);
+        }
+        if packet[2] & FLAG_ENCRYPTED == 0 {
+            if let Some(body) = plaintext_body(packet) {
+                self.pcap_write(session.pcap_port, true, packet, body).await;
+            }
+            return send(packet.to_vec()).await.map(drop);
+        }
+        let Some(plain) = session
+            .toward_shard
+            .as_ref()
+            .and_then(|keys| keys.open(packet))
+        else {
+            return Err(format!("packet of {} bytes did not open", packet.len()));
+        };
+        self.pcap_write(session.pcap_port, true, packet, &plain)
+            .await;
+        let rewritten = self.rewrite(Direction::ToClient, packet, plain).await;
+        let Some(keys) = session.toward_client.as_mut() else {
+            return Ok(());
+        };
+        send(keys.seal(rewritten.0, &rewritten.1)).await.map(drop)
+    }
+
+    /// The header and body to seal: the packet's own, with the compression flag cleared as the body is plain now, and the
+    /// messages through the rules.
+    async fn rewrite(
+        &self,
+        direction: Direction,
+        packet: &[u8],
+        plain: Vec<u8>,
+    ) -> ([u8; HEADER_LEN], Vec<u8>) {
+        let mut header: [u8; HEADER_LEN] = packet[..HEADER_LEN].try_into().unwrap_or_default();
+        header[2] &= !FLAG_COMPRESSED;
+        if packet[1] != REPLICATION_DATA || plain.len() < REPLICATION_HEADER_LEN {
+            return (header, plain);
+        }
+        let (front, area) = plain.split_at(REPLICATION_HEADER_LEN);
+        let sequence = u32::from_le_bytes(front[4..8].try_into().unwrap_or_default());
+        match split(area) {
+            Some(messages) => {
+                for (id, payload) in messages {
+                    let shown = if self.full {
+                        payload.len()
+                    } else {
+                        payload.len().min(LOG_PREVIEW_BYTES)
+                    };
+                    Stats::add(&self.stats.messages, 1);
+                    self.message(format!(
+                        "{} seq {sequence} message {id} len {} {}",
+                        direction.label(),
+                        payload.len(),
+                        to_hex(&payload[..shown])
+                    ))
+                    .await;
+                }
+            }
+            None => {
+                self.message(format!(
+                    "{} seq {sequence}: {} message bytes, not whole messages, passed as they are",
+                    direction.label(),
+                    area.len()
+                ))
+                .await
+            }
+        }
+        let outcome = self.rules.lock().await.apply(direction, area);
+        let (own, other) = match direction {
+            Direction::ToServer => (&self.queued_to_server, &self.queued_to_client),
+            Direction::ToClient => (&self.queued_to_client, &self.queued_to_server),
+        };
+        let mut new_area = area.to_vec();
+        let mut notes = Vec::new();
+        if let Some(outcome) = outcome {
+            new_area = outcome.area;
+            notes = outcome.notes;
+            other.lock().await.extend(outcome.replies);
+        }
+        {
+            let mut queue = own.lock().await;
+            while queue.first().is_some_and(|message| {
+                REPLICATION_HEADER_LEN + new_area.len() + message.len() <= MAX_BODY
+            }) {
+                let message = queue.remove(0);
+                new_area.extend_from_slice(&message);
+                notes.push(format!(
+                    "{} queued message of {} bytes added",
+                    direction.label(),
+                    message.len()
+                ));
+            }
+        }
+        if notes.is_empty() {
+            return (header, plain);
+        }
+        if REPLICATION_HEADER_LEN + new_area.len() > MAX_BODY {
+            self.note(format!("{} seq {sequence}: the rewritten messages do not fit one packet, passed as they were", direction.label())).await;
+            return (header, plain);
+        }
+        for line in notes {
+            self.note(format!("rule: {line}")).await;
+        }
+        (header, [front, &new_area].concat())
+    }
+}
+
+/// A UDP socket connected to `shard` (`host:port`): over IPv6 when the host has an AAAA record, else over IPv4.
+async fn connect_udp_preferring_ipv6(shard: &str) -> Result<UdpSocket, String> {
+    let mut last = format!("connect {shard}: no address");
+    for candidate in hub::resolve_preferring_ipv6(shard)
+        .await
+        .map_err(|e| format!("resolve {shard}: {e}"))?
+    {
+        let any = if candidate.is_ipv6() {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let socket = UdpSocket::bind(any)
+            .await
+            .map_err(|e| format!("bind: {e}"))?;
+        match socket.connect(candidate).await {
+            Ok(()) => return Ok(socket),
+            Err(error) => last = format!("connect {candidate}: {error}"),
+        }
+    }
+    Err(last)
+}
+
+/// The listen addresses as one line for the startup note.
+fn join_addresses(addresses: &[SocketAddr]) -> String {
+    addresses
+        .iter()
+        .map(SocketAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    let args = Args::parse();
+    if args.hub.is_none() && args.shard.is_none() && args.endpoint.is_none() {
+        return Err(
+            "pass --shard (the shard to relay to), --hub (the hub to relay the game's hub connection through), or --endpoint (the endpoint to relay the game's gRPC through)"
+                .into(),
+        );
+    }
+    if (args.hub.is_some() || args.endpoint.is_some())
+        && (args.cert.is_none() || args.key.is_none())
+    {
+        return Err(
+            "the hub and endpoint proxies need --cert and --key, the certificate the game trusts"
+                .into(),
+        );
+    }
+    let rules = match &args.rules {
+        Some(path) => Rules::load(&path.to_string_lossy())?,
+        None => Rules::default(),
+    };
+    let log = match &args.log {
+        Some(path) => Some(
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .await
+                .map_err(|e| format!("{}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+    let pcap = if args.no_pcap {
+        None
+    } else {
+        match Pcap::open(&args.pcap, args.pcap_min_pages.saturating_mul(PAGE_SIZE)).await {
+            Ok(pcap) => Some(Arc::new(pcap)),
+            Err(error) => {
+                eprintln!("iris: pcap: {error}");
+                None
+            }
+        }
+    };
+    let listener = Arc::new(
+        UdpSocket::bind(args.listen)
+            .await
+            .map_err(|e| format!("bind {}: {e}", args.listen))?,
+    );
+    let shared = Arc::new(Shared {
+        stats: Stats::default(),
+        listener: listener.clone(),
+        listen: args.listen,
+        shard: Mutex::new(None),
+        fallback: args.shard.clone(),
+        sessions: Mutex::new(HashMap::new()),
+        rules: Mutex::new(rules),
+        log: Mutex::new(log),
+        full: args.full,
+        debug: args.debug,
+        pcap,
+        queued_to_client: Mutex::new(Vec::new()),
+        queued_to_server: Mutex::new(Vec::new()),
+    });
+    if let (Some(hub), Some(cert), Some(key)) =
+        (args.hub.clone(), args.cert.clone(), args.key.clone())
+    {
+        let shared = shared.clone();
+        let ca = args.ca.clone();
+        for listen in args.hub_listen.clone() {
+            let (shared, hub, cert, key, ca) = (
+                shared.clone(),
+                hub.clone(),
+                cert.clone(),
+                key.clone(),
+                ca.clone(),
+            );
+            tokio::spawn(async move {
+                if let Err(error) = hub::serve(listen, hub, &cert, &key, &ca, shared).await {
+                    eprintln!("iris hub {listen}: {error}");
+                }
+            });
+        }
+    }
+    if let (Some(endpoint), Some(cert), Some(key)) =
+        (args.endpoint.clone(), args.cert.clone(), args.key.clone())
+    {
+        let shared = shared.clone();
+        let hub_listen = args.hub_listen[0];
+        let ca = args.ca.clone();
+        for listen in args.endpoint_listen.clone() {
+            let (shared, endpoint, cert, key, ca) = (
+                shared.clone(),
+                endpoint.clone(),
+                cert.clone(),
+                key.clone(),
+                ca.clone(),
+            );
+            tokio::spawn(async move {
+                if let Err(error) =
+                    endpoint::serve(listen, endpoint, &cert, &key, &ca, hub_listen, shared).await
+                {
+                    eprintln!("iris endpoint {listen}: {error}");
+                }
+            });
+        }
+    }
+    let shard_note = args
+        .shard
+        .as_deref()
+        .map(|shard| format!(" -> {shard}"))
+        .unwrap_or_else(|| " -> the shard the hub names".into());
+    let hub_note = args
+        .hub
+        .as_deref()
+        .map(|hub| format!(", hub {} -> {hub}", join_addresses(&args.hub_listen)))
+        .unwrap_or_default();
+    let endpoint_note = args
+        .endpoint
+        .as_deref()
+        .map(|endpoint| {
+            format!(
+                ", endpoint {} -> {endpoint}",
+                join_addresses(&args.endpoint_listen)
+            )
+        })
+        .unwrap_or_default();
+    println!(
+        "iris: {}{} ({} rules{hub_note}{endpoint_note})",
+        args.listen,
+        shard_note,
+        shared.rules.lock().await.rules.len()
+    );
+
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (mut interrupt, mut terminate) = (
+            signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT handler: {e}"))?,
+            signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM handler: {e}"))?,
+        );
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            if let Some(pcap) = &shared.pcap {
+                pcap.flush().await;
+            }
+            std::process::exit(0);
+        });
+    }
+    {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(STATS_EVERY);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                shared.emit(shared.stats.take()).await;
+            }
+        });
+    }
+
+    if let Some(path) = args.rules.clone() {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut seen = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            loop {
+                tokio::time::sleep(RULES_RELOAD).await;
+                let modified = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok();
+                if modified != seen {
+                    seen = modified;
+                    match Rules::load(&path.to_string_lossy()) {
+                        Ok(rules) => {
+                            shared
+                                .note(format!("rules reloaded: {}", rules.rules.len()))
+                                .await;
+                            *shared.rules.lock().await = rules;
+                        }
+                        Err(error) => shared.note(format!("rules not reloaded: {error}")).await,
+                    }
+                }
+            }
+        });
+    }
+
+    let mut buffer = [0u8; DATAGRAM_MAX];
+    loop {
+        let (length, client) = listener
+            .recv_from(&mut buffer)
+            .await
+            .map_err(|e| format!("recv: {e}"))?;
+        if let Err(error) = shared.from_client(client, &buffer[..length]).await {
+            shared.note(format!("C>S {error}")).await;
+        }
+    }
+}

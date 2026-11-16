@@ -1,0 +1,26 @@
+/target/
+/CLAUDE.local.md
+/.claude/
+
+# Captures, logs and anything taken from a game or a service: never commit these.
+*.pcap
+*.pcap.zst
+*.pcapng
+*.log
+/captures/
+/.captures/
+/rules*.json
+!/rules.example.json
+
+# Generated certificates and keys: never commit these (the unit-test fixtures in tests/fixtures are the only exception).
+/certs/
+*.key
+*.pem
+*.p12
+*.pfx
+!/tests/fixtures/*.key
+
+__pycache__/
+/.venv
+local.env
+.env

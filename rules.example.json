@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {
+      "direction": "server",
+      "id": 45,
+      "once": true,
+      "action": { "type": "drop" }
+    }
+  ]
+}
