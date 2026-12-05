@@ -10,7 +10,11 @@
 //! The hub channel (`hub.rs`): it relays the game's TLS hub connection to the real hub and rewrites the join
 //! (`smsg_do_join_instance`) to name the proxy's own shard-channel address, remembering the shard the hub actually named so
 //! the UDP side can reach it.
+//!
+//! The endpoint channel (`endpoint.rs`, `address_swap.rs`): it relays the game's gRPC, and in what the game sends (its
+//! analytics) puts the real shard's address back where the game names the proxy's.
 
+mod address_swap;
 mod curve;
 mod endpoint;
 mod hub;
@@ -43,7 +47,7 @@ use crate::{
 use clap::Parser;
 use pcap::{Flow as PcapFlow, Pcap, Transport};
 use rules::{split, to_hex, Direction, Rules};
-use tokio::{net::UdpSocket, sync::Mutex};
+use tokio::{net::UdpSocket, sync::Mutex, time::Instant};
 
 const KEYS_PER_SIDE: usize = 3;
 /// `[u32 0][u32 sequence][u32 last sequence]` in front of the messages of a ReplicationData packet.
@@ -64,6 +68,8 @@ const HELLO_PEEK_LEN: usize = 1024;
 const FIRST_BYTES_WAIT: Duration = Duration::from_secs(2);
 const LOG_PREVIEW_BYTES: usize = 48;
 const SESSION_IDLE: Duration = Duration::from_secs(120);
+/// How long a session stays after the first disconnect ack, so the resent disconnects and acks of the exchange still pass.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
 /// The page size the pcap's write threshold counts in.
 const PAGE_SIZE: usize = 4096;
 /// The default number of pages of records the pcap collects before it writes them.
@@ -72,7 +78,10 @@ const PCAP_MIN_PAGES: usize = 2048;
 const STATS_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
-#[command(version, about = "Relays a game client to a hub and a shard and rewrites chosen messages")]
+#[command(
+    version,
+    about = "Relays a game client to a hub and a shard and rewrites chosen messages"
+)]
 struct Args {
     /// The address to listen on for the client's shard channel.
     #[arg(long, default_value = "127.0.0.1:40091", env = "IRIS_LISTEN")]
@@ -140,7 +149,11 @@ struct Args {
 
 /// One client's two legs.
 struct Session {
+    /// The shard (`host:port`) this session relays to.
+    shard: String,
     upstream: Arc<UdpSocket>,
+    /// The task reading the shard's packets, to stop it when the session is replaced.
+    task: Option<tokio::task::AbortHandle>,
     /// Our keys towards the shard (we are its client) and the keys we gave the shard's public ones.
     pairs: Vec<KeyPair>,
     /// Towards the client (we are the shard).
@@ -152,6 +165,27 @@ struct Session {
     client_keys: Vec<Point>,
     /// This session's flow in the combined pcap (0 when there is none).
     pcap_port: PcapFlow,
+    /// When the session ends, once a disconnect ack has passed (see `DISCONNECT_GRACE`).
+    closing: Option<Instant>,
+}
+
+impl Session {
+    /// Starts the session's end when `packet` is a disconnect ack (see `closing_after`).
+    fn note_disconnect(&mut self, packet: &[u8], now: Instant) {
+        self.closing = closing_after(self.closing, packet[1], now);
+    }
+}
+
+/// When a session ends after a packet of type `packet_type` passed at `now`: `DISCONNECT_GRACE` after the first disconnect
+/// ack, an end already set staying as it is.
+fn closing_after(closing: Option<Instant>, packet_type: u8, now: Instant) -> Option<Instant> {
+    closing.or((packet_type == DISCONNECT_ACK).then(|| now + DISCONNECT_GRACE))
+}
+
+/// How long the shard reader waits for the next packet: until the session's end once a disconnect ack has passed, else
+/// `SESSION_IDLE`.
+fn session_wait(closing: Option<Instant>, now: Instant) -> Duration {
+    closing.map_or(SESSION_IDLE, |end| end.saturating_duration_since(now))
 }
 
 /// Totals of what went through the proxy since the last stats line.
@@ -190,8 +224,9 @@ struct Shared {
     stats: Stats,
     listener: Arc<UdpSocket>,
     listen: SocketAddr,
-    /// The shard the hub last named, as `host:port`; the UDP proxy's upstream while there is one.
-    shard: Mutex<Option<String>>,
+    /// The shard the hub last named, as `host:port`; the UDP proxy's upstream while there is one. A plain mutex, never held
+    /// across an await, so the endpoint's request bodies can read it while they are polled.
+    shard: std::sync::Mutex<Option<String>>,
     /// The `--shard` fallback, for when no join has come through the hub yet.
     fallback: Option<String>,
     sessions: Mutex<HashMap<SocketAddr, Arc<Mutex<Session>>>>,
@@ -227,6 +262,19 @@ fn request_parts(body: &[u8]) -> Option<(usize, Vec<Point>)> {
         .map(|_| Point::parse(reader.take(KEY_LEN)?))
         .collect::<Option<Vec<_>>>()?;
     Some((start, keys))
+}
+
+/// Whether a session made for `session_shard` with the client's keys `session_keys` (empty before its first connect
+/// request) is no longer the one a connect request with `request_keys` belongs to, now that the shard address is
+/// `current_shard`: the client reuses its UDP port when it moves to another shard, so a new handshake on the same address
+/// needs a new session (a new upstream and new keys), while a resent connect request (the same keys) keeps the old one.
+fn session_is_stale(
+    session_shard: &str,
+    session_keys: &[Point],
+    current_shard: &str,
+    request_keys: &[Point],
+) -> bool {
+    session_shard != current_shard || (!session_keys.is_empty() && session_keys != request_keys)
 }
 
 /// The name of a protocol packet type, for the debug log.
@@ -382,14 +430,25 @@ impl Shared {
 
     /// The shard the hub proxy last saw a join name, or the `--shard` fallback while there is none.
     async fn shard_address(&self) -> Result<String, String> {
-        self.shard.lock().await.clone().or_else(|| self.fallback.clone()).ok_or_else(|| {
+        self.current_shard().or_else(|| self.fallback.clone()).ok_or_else(|| {
             "no shard address yet: waiting for the hub's smsg_do_join_instance (or pass --shard)".into()
         })
     }
 
+    /// The shard the hub last named, if any.
+    fn current_shard(&self) -> Option<String> {
+        self.shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Remembers the shard a join named, for the UDP proxy's upstream.
     async fn set_shard(&self, address: String) {
-        *self.shard.lock().await = Some(address.clone());
+        *self
+            .shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address.clone());
         self.note(format!("shard address {address}")).await;
     }
 
@@ -409,7 +468,9 @@ impl Shared {
             _ => 0,
         };
         let session = Arc::new(Mutex::new(Session {
+            shard,
             upstream: Arc::new(upstream),
+            task: None,
             pairs: (0..KEYS_PER_SIDE).map(|_| KeyPair::generate()).collect(),
             toward_client: None,
             toward_shard: None,
@@ -417,12 +478,59 @@ impl Shared {
             ack: None,
             client_keys: Vec::new(),
             pcap_port,
+            closing: None,
         }));
         sessions.insert(client, session.clone());
         let (shared, task_session) = (self.clone(), session.clone());
-        tokio::spawn(async move { shared.from_shard(client, task_session).await });
-        self.note(format!("session for {client}")).await;
+        let task = tokio::spawn(async move { shared.from_shard(client, task_session).await });
+        let shard = {
+            let mut new = session.lock().await;
+            new.task = Some(task.abort_handle());
+            new.shard.clone()
+        };
+        self.note(format!("session for {client} -> {shard}")).await;
         Ok(session)
+    }
+
+    /// Ends `client`'s session when a connect request with `request_keys` starts a new handshake on it (see
+    /// `session_is_stale`), so the next `session_for` makes a fresh one towards the current shard.
+    async fn end_stale_session(
+        &self,
+        client: SocketAddr,
+        request_keys: &[Point],
+    ) -> Result<(), String> {
+        let current = self.shard_address().await?;
+        let Some(session) = self.sessions.lock().await.get(&client).cloned() else {
+            return Ok(());
+        };
+        let (shard, task, pcap_port) = {
+            let old = session.lock().await;
+            if !session_is_stale(&old.shard, &old.client_keys, &current, request_keys) {
+                return Ok(());
+            }
+            (old.shard.clone(), old.task.clone(), old.pcap_port)
+        };
+        if let Some(task) = task {
+            task.abort();
+        }
+        self.remove_session(client, &session).await;
+        self.pcap_close(pcap_port).await;
+        self.note(format!(
+            "session for {client} -> {shard} replaced: a new connect request (shard {current})"
+        ))
+        .await;
+        Ok(())
+    }
+
+    /// Takes `session` out of the table, unless another session has already taken its place for `client`.
+    async fn remove_session(&self, client: SocketAddr, session: &Arc<Mutex<Session>>) {
+        let mut sessions = self.sessions.lock().await;
+        if sessions
+            .get(&client)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            sessions.remove(&client);
+        }
     }
 
     /// One datagram from the client.
@@ -452,9 +560,6 @@ impl Shared {
             )
         })
         .await;
-        let session = self.session_for(client).await?;
-        let mut session = session.lock().await;
-        let upstream = session.upstream.clone();
         if packet[1] == CONNECT_REQUEST && packet[2] & FLAG_PLAINTEXT != 0 {
             let Some(body) = plaintext_body(packet) else {
                 return Ok(());
@@ -462,6 +567,10 @@ impl Shared {
             let Some((start, keys)) = request_parts(body) else {
                 return Err("a connect request we cannot read".into());
             };
+            self.end_stale_session(client, &keys).await?;
+            let session = self.session_for(client).await?;
+            let mut session = session.lock().await;
+            let upstream = session.upstream.clone();
             if session.request.is_empty() {
                 let mut ours = body[..start].to_vec();
                 for pair in &session.pairs {
@@ -478,6 +587,23 @@ impl Shared {
                 .map_err(|e| format!("send: {e}"))?;
             return Ok(());
         }
+        // A resent disconnect or ack after its session ended must not open a new one towards the shard.
+        if matches!(packet[1], DISCONNECT | DISCONNECT_ACK)
+            && !self.sessions.lock().await.contains_key(&client)
+        {
+            self.debug(|| {
+                format!(
+                    "shard {client}: {} without a session, dropped",
+                    packet_type(packet[1])
+                )
+            })
+            .await;
+            return Ok(());
+        }
+        let session = self.session_for(client).await?;
+        let mut session = session.lock().await;
+        session.note_disconnect(packet, Instant::now());
+        let upstream = session.upstream.clone();
         if packet[2] & FLAG_ENCRYPTED == 0 {
             if let Some(body) = plaintext_body(packet) {
                 self.pcap_write(session.pcap_port, false, packet, body)
@@ -515,8 +641,8 @@ impl Shared {
         let upstream = session.lock().await.upstream.clone();
         let mut buffer = [0u8; DATAGRAM_MAX];
         loop {
-            let length = match tokio::time::timeout(SESSION_IDLE, upstream.recv(&mut buffer)).await
-            {
+            let wait = session_wait(session.lock().await.closing, Instant::now());
+            let length = match tokio::time::timeout(wait, upstream.recv(&mut buffer)).await {
                 Ok(Ok(length)) => length,
                 _ => break,
             };
@@ -525,10 +651,15 @@ impl Shared {
                 self.note(format!("S>C {error}")).await;
             }
         }
-        self.sessions.lock().await.remove(&client);
-        let pcap_port = session.lock().await.pcap_port;
+        self.remove_session(client, &session).await;
+        let (pcap_port, disconnected) = {
+            let session = session.lock().await;
+            (session.pcap_port, session.closing.is_some())
+        };
         self.pcap_close(pcap_port).await;
-        self.note(format!("session for {client} ended")).await;
+        let reason = if disconnected { "disconnected" } else { "idle" };
+        self.note(format!("session for {client} ended ({reason})"))
+            .await;
     }
 
     async fn shard_packet(
@@ -559,6 +690,7 @@ impl Shared {
         })
         .await;
         let mut session = session.lock().await;
+        session.note_disconnect(packet, Instant::now());
         let send = |bytes: Vec<u8>| async move {
             self.listener
                 .send_to(&bytes, client)
@@ -787,7 +919,7 @@ async fn main() -> Result<(), String> {
         stats: Stats::default(),
         listener: listener.clone(),
         listen: args.listen,
-        shard: Mutex::new(None),
+        shard: std::sync::Mutex::new(None),
         fallback: args.shard.clone(),
         sessions: Mutex::new(HashMap::new()),
         rules: Mutex::new(rules),
@@ -934,5 +1066,77 @@ async fn main() -> Result<(), String> {
         if let Err(error) = shared.from_client(client, &buffer[..length]).await {
             shared.note(format!("C>S {error}")).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD_SHARD: &str = "192.0.2.1:64300";
+    const NEW_SHARD: &str = "192.0.2.1:64308";
+
+    fn keys() -> Vec<Point> {
+        (0..KEYS_PER_SIDE)
+            .map(|_| KeyPair::generate().public)
+            .collect()
+    }
+
+    #[test]
+    fn the_first_disconnect_ack_starts_the_end() {
+        let now = Instant::now();
+        assert_eq!(closing_after(None, DISCONNECT, now), None);
+        assert_eq!(closing_after(None, REPLICATION_DATA, now), None);
+        assert_eq!(
+            closing_after(None, DISCONNECT_ACK, now),
+            Some(now + DISCONNECT_GRACE)
+        );
+        // A later ack does not push the end back.
+        let later = now + DISCONNECT_GRACE;
+        assert_eq!(
+            closing_after(Some(later), DISCONNECT_ACK, later),
+            Some(later)
+        );
+    }
+
+    #[test]
+    fn an_open_session_waits_the_idle_time() {
+        assert_eq!(session_wait(None, Instant::now()), SESSION_IDLE);
+    }
+
+    #[test]
+    fn a_disconnected_session_waits_only_for_its_end() {
+        let now = Instant::now();
+        assert_eq!(
+            session_wait(Some(now + DISCONNECT_GRACE), now),
+            DISCONNECT_GRACE
+        );
+        assert_eq!(
+            session_wait(Some(now), now + DISCONNECT_GRACE),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_resent_connect_request_keeps_the_session() {
+        let client = keys();
+        assert!(!session_is_stale(OLD_SHARD, &client, OLD_SHARD, &client));
+    }
+
+    #[test]
+    fn the_first_connect_request_keeps_a_new_session() {
+        assert!(!session_is_stale(OLD_SHARD, &[], OLD_SHARD, &keys()));
+    }
+
+    #[test]
+    fn new_keys_on_the_same_address_replace_the_session() {
+        assert!(session_is_stale(OLD_SHARD, &keys(), OLD_SHARD, &keys()));
+    }
+
+    #[test]
+    fn a_new_shard_replaces_the_session() {
+        let client = keys();
+        assert!(session_is_stale(OLD_SHARD, &client, NEW_SHARD, &client));
+        assert!(session_is_stale(OLD_SHARD, &[], NEW_SHARD, &client));
     }
 }

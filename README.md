@@ -12,7 +12,9 @@ relays it to the servers you name, can rewrite chosen messages and writes a capt
 - **Hub channel (TLS over TCP):** terminates the client's TLS with a certificate you generate, relays to the real hub over
   a new TLS connection (optionally pinning its certificate), and rewrites the join notice so the client is sent to Iris's
   shard address.
-- **Endpoint channel (HTTP/2, gRPC):** the same relay for the services endpoint, recorded as plain HTTP/2.
+- **Endpoint channel (HTTP/2, gRPC):** the same relay for the services endpoint, recorded as plain HTTP/2. In what the
+  game sends (its analytics), the proxy's shard address is put back to the real shard's, so the reports match a direct
+  connection.
 - **Shard channel (UDP):** takes part in the key exchange as one end of each side, opens each encrypted packet, applies
   your rules and seals it again for the other side.
 - **Rules:** a JSON file, reloaded when it changes, that drops, replaces, patches or injects messages

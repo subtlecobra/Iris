@@ -3,7 +3,8 @@
 //! Every request passes through to the real endpoint, but `GetLastAssignment` — the call that names the hub — gets its
 //! `Assignment.endpoint` rewritten to point the client at our hub listen address. The proxy shows the `--cert`/`--key`
 //! certificate towards the game (the client trusts it, placed in the folder the game reads) and verifies the endpoint's
-//! certificate against the OS root store and the `--ca` certificates.
+//! certificate against the OS root store and the `--ca` certificates. Every request body goes through
+//! `address_swap`, so what the game reports (its analytics) names the real shard, not the proxy's shard address.
 
 use std::{
     net::SocketAddr,
@@ -23,7 +24,10 @@ use rustls::pki_types::ServerName;
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::{hub, Shared, Stats};
+use crate::{
+    address_swap::{self, SwapBody, SwapSource, GRPC_ENCODING_GZIP, GRPC_ENCODING_HEADER},
+    hub, Shared, Stats,
+};
 
 /// The ALPN protocol gRPC clients insist on being offered back.
 const ALPN_H2: &[u8] = b"h2";
@@ -240,6 +244,15 @@ async fn forward(
     });
 
     let (parts, body) = request.into_parts();
+    let path = parts.uri.path().to_string();
+    let gzip = parts
+        .headers
+        .get(GRPC_ENCODING_HEADER)
+        .is_some_and(|value| {
+            value
+                .as_bytes()
+                .eq_ignore_ascii_case(GRPC_ENCODING_GZIP.as_bytes())
+        });
     // HTTP/2 carries the scheme and authority in the request's URI: the real endpoint's, not the proxy's.
     let target = format!(
         "https://{}{}",
@@ -247,11 +260,41 @@ async fn forward(
         parts.uri.path_and_query().map_or("/", |path| path.as_str())
     );
     let mut builder = RequestBuilder::new().method(parts.method).uri(target);
-    for (name, value) in &parts.headers {
+    // A rewritten message has another length, so a declared body length would be wrong.
+    for (name, value) in parts
+        .headers
+        .iter()
+        .filter(|(name, _)| *name != CONTENT_LENGTH)
+    {
         builder = builder.header(name, value);
     }
-    let request = builder.body(body.map_err(|error| Box::new(error) as BoxError).boxed())?;
+    let body = SwapBody::new(body, gzip, swap_source(shared, peer, path));
+    let request = builder.body(body.boxed())?;
     Ok(sender.send_request(request).await?)
+}
+
+/// The replacements for one request from `peer` to `path`: the proxy's shard address to the shard the hub last named (none
+/// while there is none), with a note each time a message is changed.
+fn swap_source(shared: &Arc<Shared>, peer: SocketAddr, path: String) -> Arc<SwapSource> {
+    let (reader, noter) = (shared.clone(), shared.clone());
+    Arc::new(SwapSource {
+        swaps: Box::new(move || {
+            reader
+                .current_shard()
+                .map(|real| address_swap::address_swaps(reader.listen, &real))
+                .unwrap_or_default()
+        }),
+        on_swap: Box::new(move || {
+            let (shared, path) = (noter.clone(), path.clone());
+            tokio::spawn(async move {
+                shared
+                    .note(format!(
+                        "endpoint {peer}: {path}: the proxy's shard address replaced by the real shard's"
+                    ))
+                    .await
+            });
+        }),
+    })
 }
 
 /// Rewrites the hub address in every `GetLastAssignment` response message of a gRPC message stream, leaving other messages alone.
