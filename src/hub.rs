@@ -455,7 +455,6 @@ pub async fn serve(
             };
             let upstream = shared.pcap_tap(upstream, port);
             let outcome = relay(tls, upstream, shared.clone(), peer).await;
-            shared.pcap_close(port).await;
             match outcome {
                 Ok(()) => shared.debug(|| format!("hub {peer}: relay done")).await,
                 Err(error) => shared.note(format!("hub {peer}: {error}")).await,

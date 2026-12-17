@@ -219,6 +219,11 @@ impl Pcap {
 
     /// The end of a connection: a TCP one closes with FINs, and the flow is forgotten.
     pub async fn close(&self, flow: Flow) {
+        self.end(flow);
+    }
+
+    /// The same as [`Pcap::close`], without waiting: for a tap being dropped.
+    fn end(&self, flow: Flow) {
         let _ = self.commands.send(Command::Close(flow));
     }
 
@@ -347,6 +352,15 @@ impl<S> Tap<S> {
         Self {
             inner: stream,
             pcap: pcap.filter(|_| flow != 0).map(|pcap| (pcap, flow)),
+        }
+    }
+}
+
+/// The flow ends with the stream itself, so nothing read from it can come after the close and be lost.
+impl<S> Drop for Tap<S> {
+    fn drop(&mut self) {
+        if let Some((pcap, flow)) = &self.pcap {
+            pcap.end(*flow);
         }
     }
 }

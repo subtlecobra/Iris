@@ -10,6 +10,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -19,9 +20,9 @@ use hyper::{
     body::Incoming, client::conn::http2 as client_http2, server::conn::http2 as server_http2,
     service::service_fn, Request, Response,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Mutex};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::{
@@ -36,6 +37,13 @@ const ALPN_H2: &[u8] = b"h2";
 const GET_LAST_ASSIGNMENT: &str = "/GetLastAssignment";
 /// The response header a gRPC call that failed at once carries its status in (the others send it as a trailer).
 const GRPC_STATUS_HEADER: &str = "grpc-status";
+
+/// How long opening the connection to the endpoint may take: the requests that come meanwhile wait for it.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often the connection to the endpoint is checked with an HTTP/2 ping while nothing arrives on it, and how long the
+/// answer may take before the connection counts as dead.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(120);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An error any of the proxy's sources (io, tls, hyper) can become.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -53,7 +61,12 @@ struct Upstream {
     hub_host: String,
     /// The hub port the rewritten assignment names.
     hub_port: u16,
+    /// The open connection to the endpoint, which every request shares (none before the first one).
+    sender: Arc<Mutex<Option<Sender>>>,
 }
+
+/// Sends requests on an open HTTP/2 connection to the endpoint.
+type Sender = client_http2::SendRequest<ProxyBody>;
 
 /// Listens on `listen` and relays each gRPC connection to `endpoint`, rewriting the hub address the assignment names.
 pub async fn serve(
@@ -74,6 +87,7 @@ pub async fn serve(
         connector: TlsConnector::from(hub::client_config(ca, &[ALPN_H2])?),
         hub_host: hub_listen.ip().to_string(),
         hub_port: hub_listen.port(),
+        sender: Arc::default(),
     };
     let listener = TcpListener::bind(listen)
         .await
@@ -188,26 +202,42 @@ async fn handle_request(
     Ok(Response::from_parts(parts, body))
 }
 
-/// One request to the real endpoint over a fresh TLS + HTTP/2 connection (ALPN `h2`, which its front end requires); the
-/// response comes back with its body still streaming.
-async fn forward(
+/// The shared connection to the real endpoint, opened when there is none or the last one has closed.
+///
+/// The game keeps one connection and sends its calls on it at once, and its menu depends on how soon some are answered: a
+/// connection of its own for each call would delay every one by a TCP and a TLS handshake.
+async fn endpoint_sender(
     upstream: &Upstream,
     shared: &Arc<Shared>,
     peer: SocketAddr,
-    request: Request<Incoming>,
-) -> Result<Response<Incoming>, BoxError> {
+) -> Result<Sender, BoxError> {
+    // Held while connecting, so requests that come together wait for one connection instead of opening one each.
+    let mut current = upstream.sender.lock().await;
+    if let Some(sender) = current.as_ref().filter(|sender| !sender.is_closed()) {
+        return Ok(sender.clone());
+    }
+    let sender = tokio::time::timeout(CONNECT_TIMEOUT, connect(upstream, shared, peer))
+        .await
+        .map_err(|_| format!("no connection to the endpoint in {CONNECT_TIMEOUT:?}"))??;
+    *current = Some(sender.clone());
+    Ok(sender)
+}
+
+/// A new TLS + HTTP/2 connection to the real endpoint (ALPN `h2`, which its front end requires).
+async fn connect(
+    upstream: &Upstream,
+    shared: &Arc<Shared>,
+    peer: SocketAddr,
+) -> Result<Sender, BoxError> {
     shared
         .debug(|| format!("endpoint {peer}: connecting to {}", upstream.address))
         .await;
     let socket = hub::connect_preferring_ipv6(&upstream.address).await?;
     // The pcap's server side is the endpoint's real address, as resolved by the connect.
-    let mut port = 0;
-    if let (Ok(actual), Ok(local)) = (socket.peer_addr(), socket.local_addr()) {
+    let addresses = socket.local_addr().ok().zip(socket.peer_addr().ok());
+    if let Some((_, actual)) = addresses {
         shared
             .debug(|| format!("endpoint {peer}: connected to {actual}"))
-            .await;
-        port = shared
-            .pcap_connection(local, actual, crate::Transport::Tcp)
             .await;
     }
     shared
@@ -232,17 +262,35 @@ async fn forward(
             )
         })
         .await;
-    // Everything under this TLS layer (the HTTP/2 stream) goes to the pcap as it passes.
-    let tls = shared.pcap_tap(tls, port);
-    let (mut sender, connection) = client_http2::Builder::new(TokioExecutor::new())
+    let flow = match addresses {
+        Some((local, actual)) => {
+            shared
+                .pcap_connection(local, actual, crate::Transport::Tcp)
+                .await
+        }
+        None => 0,
+    };
+    // Everything under this TLS layer (the HTTP/2 stream) goes to the pcap as it passes. The tap ends the flow: hyper's
+    // connection future is done once no more requests can come, while responses may still be arriving.
+    let tls = shared.pcap_tap(tls, flow);
+    let (sender, connection) = client_http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
         .handshake::<_, ProxyBody>(TokioIo::new(tls))
         .await?;
-    let closer = shared.clone();
-    tokio::spawn(async move {
-        let _ = connection.await;
-        closer.pcap_close(port).await;
-    });
+    tokio::spawn(connection);
+    Ok(sender)
+}
 
+/// One request to the real endpoint on the shared connection; the response comes back with its body still streaming.
+async fn forward(
+    upstream: &Upstream,
+    shared: &Arc<Shared>,
+    peer: SocketAddr,
+    request: Request<Incoming>,
+) -> Result<Response<Incoming>, BoxError> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_string();
     let gzip = parts
@@ -270,7 +318,18 @@ async fn forward(
     }
     let body = SwapBody::new(body, gzip, swap_source(shared, peer, path));
     let request = builder.body(body.boxed())?;
-    Ok(sender.send_request(request).await?)
+    let mut sender = endpoint_sender(upstream, shared, peer).await?;
+    match sender.try_send_request(request).await {
+        Ok(response) => Ok(response),
+        // The connection closed before the request went out on it: the request comes back whole, for a new connection.
+        Err(mut error) => match error.take_message() {
+            Some(request) => {
+                let mut sender = endpoint_sender(upstream, shared, peer).await?;
+                Ok(sender.send_request(request).await?)
+            }
+            None => Err(error.into_error().into()),
+        },
+    }
 }
 
 /// The replacements for one request from `peer` to `path`: the proxy's shard address to the shard the hub last named (none
@@ -544,5 +603,202 @@ mod tests {
         let framed = grpc(varint_field(1, 42));
         let out = rewrite_grpc(&framed, "127.0.0.1", 8000);
         assert_eq!(out, framed);
+    }
+
+    const EARLY_PART: &[u8] = b"EARLYPART";
+    const LATE_PART: &[u8] = b"LATEPART";
+    /// Longer than the proxy needs to pass on the early part, so the late one comes on its own.
+    const LATE_AFTER: Duration = Duration::from_millis(200);
+    /// Time enough for the endpoint's goodbye to arrive, with the late part still to come.
+    const NEXT_CALL_AFTER: Duration = Duration::from_millis(100);
+
+    /// A response body fed through a channel.
+    struct ChannelBody(tokio::sync::mpsc::UnboundedReceiver<hyper::body::Frame<Bytes>>);
+
+    impl hyper::body::Body for ChannelBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            self.0.poll_recv(context).map(|frame| frame.map(Ok))
+        }
+    }
+
+    /// Answers with the early part at once, and the late part and the trailers after `LATE_AFTER`.
+    fn late_response() -> Response<ChannelBody> {
+        let (frames, body) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = frames.send(hyper::body::Frame::data(Bytes::from_static(EARLY_PART)));
+            tokio::time::sleep(LATE_AFTER).await;
+            let _ = frames.send(hyper::body::Frame::data(Bytes::from_static(LATE_PART)));
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert(GRPC_STATUS_HEADER, "0".parse().unwrap());
+            let _ = frames.send(hyper::body::Frame::trailers(trailers));
+        });
+        Response::new(ChannelBody(body))
+    }
+
+    /// The proxy in front of a local endpoint, and a game connected to it.
+    struct Relay {
+        game: client_http2::SendRequest<Full<Bytes>>,
+        /// How many connections the endpoint has accepted.
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+        pcap: Arc<crate::Pcap>,
+        path: PathBuf,
+    }
+
+    impl Relay {
+        /// With `retire`, the endpoint says goodbye on a connection as soon as it has one request on it, as a front end
+        /// does when it moves its clients to another server: that request is still answered, but no other is taken.
+        async fn start(name: &str, retire: bool) -> Self {
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            let (cert, key) = (fixtures.join("server.crt"), fixtures.join("server.key"));
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = endpoint.local_addr().unwrap().to_string();
+            let acceptor = TlsAcceptor::from(hub::server_config(&cert, &key, &[ALPN_H2]).unwrap());
+            let accepted = connections.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (socket, _) = endpoint.accept().await.unwrap();
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let tls = acceptor.accept(socket).await.unwrap();
+                        let asked = Arc::new(tokio::sync::Notify::new());
+                        let notify = asked.clone();
+                        let connection = server_http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(
+                                TokioIo::new(tls),
+                                service_fn(move |_: Request<Incoming>| {
+                                    notify.notify_one();
+                                    async { Ok::<_, std::convert::Infallible>(late_response()) }
+                                }),
+                            );
+                        tokio::pin!(connection);
+                        if retire {
+                            tokio::select! {
+                                _ = connection.as_mut() => return,
+                                _ = asked.notified() => connection.as_mut().graceful_shutdown(),
+                            }
+                        }
+                        let _ = connection.await;
+                    });
+                }
+            });
+
+            let path =
+                std::env::temp_dir().join(format!("iris-{name}-{}.pcap", std::process::id()));
+            let pcap = Arc::new(crate::Pcap::open(&path, 0).await.unwrap());
+            let shared = Arc::new(Shared {
+                stats: Stats::default(),
+                listener: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                listen: "127.0.0.1:40091".parse().unwrap(),
+                shard: Default::default(),
+                fallback: None,
+                sessions: Default::default(),
+                rules: Default::default(),
+                log: Default::default(),
+                full: false,
+                debug: false,
+                pcap: Some(pcap.clone()),
+                queued_to_client: Default::default(),
+                queued_to_server: Default::default(),
+            });
+            // A port that was free a moment ago.
+            let listen = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|free| free.local_addr())
+                .unwrap();
+            let ca = cert.clone();
+            tokio::spawn(async move {
+                serve(
+                    listen,
+                    address,
+                    &cert,
+                    &key,
+                    &[cert.clone()],
+                    listen,
+                    shared,
+                )
+                .await
+            });
+            let socket = loop {
+                match tokio::net::TcpStream::connect(listen).await {
+                    Ok(socket) => break socket,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            };
+            let tls = TlsConnector::from(hub::client_config(&[ca], &[ALPN_H2]).unwrap())
+                .connect(ServerName::try_from("localhost").unwrap(), socket)
+                .await
+                .unwrap();
+            let (game, connection) = client_http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            Self {
+                game,
+                connections,
+                pcap,
+                path,
+            }
+        }
+
+        /// One call from the game, which must get the whole answer and its status.
+        async fn call(&self) {
+            let request = Request::post("https://localhost/service/Call")
+                .body(Full::new(Bytes::from(grpc(Vec::new()))))
+                .unwrap();
+            let response = self.game.clone().send_request(request).await.unwrap();
+            let body = response.into_body().collect().await.unwrap();
+            assert_eq!(body.trailers().unwrap()[GRPC_STATUS_HEADER], "0");
+            assert_eq!(body.to_bytes(), [EARLY_PART, LATE_PART].concat());
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// How many early and late parts the pcap holds.
+        async fn recorded(self) -> (usize, usize) {
+            self.pcap.flush().await;
+            let bytes = std::fs::read(&self.path).unwrap();
+            std::fs::remove_file(&self.path).unwrap();
+            let count = |part: &[u8]| bytes.windows(part.len()).filter(|at| *at == part).count();
+            (count(EARLY_PART), count(LATE_PART))
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_share_one_connection_to_the_endpoint() {
+        let relay = Relay::start("shared", false).await;
+        // Together while there is no connection yet, then one after another.
+        tokio::join!(relay.call(), relay.call(), relay.call());
+        relay.call().await;
+        relay.call().await;
+        assert_eq!(relay.connections(), 1);
+        assert_eq!(relay.recorded().await, (5, 5));
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_replaced_and_its_last_answer_recorded() {
+        const CALLS: usize = 5;
+        let relay = Relay::start("retired", true).await;
+        // Each call but the last is still being answered when the next one needs a new connection.
+        let calls = (0u32..).take(CALLS).map(|index| {
+            let relay = &relay;
+            async move {
+                tokio::time::sleep(NEXT_CALL_AFTER * index).await;
+                relay.call().await;
+            }
+        });
+        let [a, b, c, d, e]: [_; CALLS] = calls.collect::<Vec<_>>().try_into().ok().unwrap();
+        tokio::join!(a, b, c, d, e);
+        assert_eq!(relay.connections(), CALLS);
+        assert_eq!(relay.recorded().await, (CALLS, CALLS));
     }
 }

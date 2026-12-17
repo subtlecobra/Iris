@@ -399,7 +399,7 @@ impl Shared {
     }
 
     /// `stream` (the proxy's side of a connection to the real server) recording everything under its TLS layer into the
-    /// pcap on `flow`.
+    /// pcap on `flow`, which ends when the stream is dropped.
     pub fn pcap_tap<S>(&self, stream: S, flow: PcapFlow) -> pcap::Tap<S> {
         pcap::Tap::new(stream, self.pcap.clone(), flow)
     }
