@@ -6,11 +6,12 @@
 *.pcap
 *.pcap.zst
 *.pcapng
+*.pcapng.zst
 *.log
 /captures/
 /.captures/
-/rules*.json
-!/rules.example.json
+/plugins*.json
+!/plugins.example.json
 
 # Generated certificates and keys: never commit these (the unit-test fixtures in tests/fixtures are the only exception).
 /certs/

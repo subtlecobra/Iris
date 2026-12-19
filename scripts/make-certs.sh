@@ -17,6 +17,8 @@
 set -euo pipefail
 repo=$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")
 cd "$repo"
+# Git Bash on Windows would take the certificate names ("/CN=...") for paths and rewrite them.
+export MSYS2_ARG_CONV_EXCL="/CN="
 command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
 
 host=${IRIS_HUB_HOST:-localhost}

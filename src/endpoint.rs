@@ -700,13 +700,11 @@ mod tests {
                 shard: Default::default(),
                 fallback: None,
                 sessions: Default::default(),
-                rules: Default::default(),
+                plugins: Default::default(),
                 log: Default::default(),
                 full: false,
                 debug: false,
                 pcap: Some(pcap.clone()),
-                queued_to_client: Default::default(),
-                queued_to_server: Default::default(),
             });
             // A port that was free a moment ago.
             let listen = std::net::TcpListener::bind("127.0.0.1:0")

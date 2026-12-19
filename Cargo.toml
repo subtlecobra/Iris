@@ -1,10 +1,10 @@
 [package]
 name = "iris"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Network proxy for research on a game's hub and shard channels: relays a client to the real servers, rewrites chosen messages and records a Wireshark-readable capture"
+description = "Network proxy for research on a game's hub and shard channels: relays a client to the real servers, lets plugins change the messages and records a Wireshark-readable capture"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -34,5 +34,4 @@ zstd = "0.13"
 codegen-units = 16
 lto = "thin"
 opt-level = 3
-panic = "abort"
 strip = true

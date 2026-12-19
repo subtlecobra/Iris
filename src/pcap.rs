@@ -1,6 +1,9 @@
 //! A single combined pcap of what the proxy sees: the hub and endpoint connections as TCP, the shard channel as UDP. Each
 //! record is a synthetic raw IP packet carrying the bytes, so the file opens in Wireshark.
 //!
+//! The file is a pcapng when its name says so (`.pcapng`, `.pcapng.zst`), and then names the Iris version that wrote it;
+//! else it is a classic pcap, which has no place for that.
+//!
 //! The hub and the endpoint are recorded under their TLS layer: a [`Tap`] on the proxy's side of the connection to the real
 //! server copies every byte read and written, so the TCP payload is the whole decrypted stream (hub frames with their
 //! headers, the endpoint's HTTP/2 frames). Each connection gets a three-way handshake, data segments with sequence and
@@ -32,6 +35,28 @@ use tokio::{
 };
 
 const MAGIC: u32 = 0xA1_B2_C3_D4;
+const PCAP_VERSION: [u16; 2] = [2, 4];
+const SNAP_LEN: u32 = 65_535;
+/// The file name extension that makes the file a pcapng, before the one for zstd when there is one.
+const PCAPNG_EXTENSION: &str = "pcapng";
+const PCAPNG_VERSION: [u16; 2] = [1, 0];
+const PCAPNG_BYTE_ORDER_MAGIC: u32 = 0x1A_2B_3C_4D;
+const PCAPNG_SECTION_HEADER: u32 = 0x0A_0D_0D_0A;
+const PCAPNG_INTERFACE: u32 = 1;
+const PCAPNG_PACKET: u32 = 6;
+/// The length of a section that is still being written.
+const PCAPNG_LENGTH_UNKNOWN: u64 = u64::MAX;
+/// The section header's option for the application that wrote it, and the end of the options.
+const PCAPNG_OPTION_APPLICATION: u16 = 4;
+const PCAPNG_OPTIONS_END: [u8; 4] = [0; 4];
+/// The only interface of the file.
+const PCAPNG_INTERFACE_ID: u32 = 0;
+/// A block's type and its length, which is there twice.
+const PCAPNG_BLOCK_FRAME_LEN: usize = 12;
+const PCAPNG_ALIGNMENT: usize = 4;
+const MICROS_PER_SECOND: u64 = 1_000_000;
+/// What the pcapng names as the application that wrote it.
+const APPLICATION: &str = concat!("Iris ", env!("CARGO_PKG_VERSION"));
 /// The file name extension that makes the pcap zstd-compressed.
 const COMPRESSED_EXTENSION: &str = "zst";
 /// The zstd level of each frame: fast enough to run in the writer task, about a third of the original size on the shard's traffic.
@@ -62,6 +87,111 @@ const CLIENT_ISN_STEP: u32 = 0x9E37_79B1;
 const SERVER_ISN_STEP: u32 = 0x85EB_CA77;
 const SERVER_ISN_BASE: u32 = 0x1000_0000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Pcap,
+    PcapNg,
+}
+
+impl Format {
+    /// The format the name of the file asks for.
+    fn of(path: &Path) -> Self {
+        let plain = if is_compressed(path) {
+            path.with_extension("")
+        } else {
+            path.to_path_buf()
+        };
+        if plain.extension().is_some_and(|e| e == PCAPNG_EXTENSION) {
+            Format::PcapNg
+        } else {
+            Format::Pcap
+        }
+    }
+
+    /// What the file starts with.
+    fn header(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Format::Pcap => {
+                out.extend_from_slice(&MAGIC.to_le_bytes());
+                PCAP_VERSION
+                    .iter()
+                    .for_each(|part| out.extend_from_slice(&part.to_le_bytes()));
+                out.extend_from_slice(&0u32.to_le_bytes()); // time zone
+                out.extend_from_slice(&0u32.to_le_bytes()); // timestamp accuracy
+                out.extend_from_slice(&SNAP_LEN.to_le_bytes());
+                out.extend_from_slice(&LINKTYPE_RAW.to_le_bytes());
+            }
+            Format::PcapNg => {
+                let mut section = PCAPNG_BYTE_ORDER_MAGIC.to_le_bytes().to_vec();
+                PCAPNG_VERSION
+                    .iter()
+                    .for_each(|part| section.extend_from_slice(&part.to_le_bytes()));
+                section.extend_from_slice(&PCAPNG_LENGTH_UNKNOWN.to_le_bytes());
+                section.extend_from_slice(&PCAPNG_OPTION_APPLICATION.to_le_bytes());
+                section.extend_from_slice(&(APPLICATION.len() as u16).to_le_bytes());
+                section.extend_from_slice(APPLICATION.as_bytes());
+                pad(&mut section);
+                section.extend_from_slice(&PCAPNG_OPTIONS_END);
+                put_block(&mut out, PCAPNG_SECTION_HEADER, &[&section]);
+                // The link type's upper half is the block's reserved field. Timestamps are microseconds by default.
+                let interface = [LINKTYPE_RAW.to_le_bytes(), SNAP_LEN.to_le_bytes()].concat();
+                put_block(&mut out, PCAPNG_INTERFACE, &[&interface]);
+            }
+        }
+        out
+    }
+
+    /// Appends `packet`, seen at `(seconds, microseconds)`, as one record.
+    fn put_record(self, out: &mut Vec<u8>, (sec, usec): (u32, u32), packet: &[u8]) {
+        let length = (packet.len() as u32).to_le_bytes();
+        match self {
+            Format::Pcap => {
+                out.extend_from_slice(&sec.to_le_bytes());
+                out.extend_from_slice(&usec.to_le_bytes());
+                out.extend_from_slice(&length);
+                out.extend_from_slice(&length);
+                out.extend_from_slice(packet);
+            }
+            Format::PcapNg => {
+                let time = u64::from(sec) * MICROS_PER_SECOND + u64::from(usec);
+                let head = [
+                    PCAPNG_INTERFACE_ID.to_le_bytes(),
+                    ((time >> u32::BITS) as u32).to_le_bytes(),
+                    (time as u32).to_le_bytes(),
+                    length,
+                    length,
+                ]
+                .concat();
+                put_block(out, PCAPNG_PACKET, &[&head, packet]);
+            }
+        }
+    }
+}
+
+/// Appends a pcapng block of `kind` whose body is `parts` one after another, padded.
+fn put_block(out: &mut Vec<u8>, kind: u32, parts: &[&[u8]]) {
+    let body: usize = parts.iter().map(|part| part.len()).sum();
+    let length = (PCAPNG_BLOCK_FRAME_LEN + body.next_multiple_of(PCAPNG_ALIGNMENT)) as u32;
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
+    parts.iter().for_each(|part| out.extend_from_slice(part));
+    out.resize(
+        out.len() + body.next_multiple_of(PCAPNG_ALIGNMENT) - body,
+        0,
+    );
+    out.extend_from_slice(&length.to_le_bytes());
+}
+
+/// Fills `bytes` with zeros to the alignment of a pcapng.
+fn pad(bytes: &mut Vec<u8>) {
+    bytes.resize(bytes.len().next_multiple_of(PCAPNG_ALIGNMENT), 0);
+}
+
+fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == COMPRESSED_EXTENSION)
+}
+
 /// What a connection carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -90,6 +220,7 @@ struct Inner {
     /// Records not yet written to the file, and how many bytes they must reach to be written.
     pending: Vec<u8>,
     threshold: usize,
+    format: Format,
     /// Each write is one zstd frame.
     compressed: bool,
     flows: HashMap<Flow, Connection>,
@@ -121,22 +252,16 @@ pub struct Pcap {
 }
 
 impl Pcap {
-    /// Opens `path`, writing the global header. A path ending in `.zst` is written as a sequence of zstd frames, one per
+    /// Opens `path`, writing the file header of the format its name asks for. A path ending in `.zst` is written as a sequence of zstd frames, one per
     /// write of the pending records (so one per `threshold` bytes): the frames follow one another into a single valid
     /// zstd stream that Wireshark and `zstd -d` read as one pcap, and all but the last frame survive a crash.
     pub async fn open(path: &Path, threshold: usize) -> Result<Self, String> {
-        let compressed = path.extension().is_some_and(|e| e == COMPRESSED_EXTENSION);
+        let compressed = is_compressed(path);
+        let format = Format::of(path);
         let mut file = tokio::fs::File::create(path)
             .await
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut global = Vec::with_capacity(24);
-        global.extend_from_slice(&MAGIC.to_le_bytes());
-        global.extend_from_slice(&2u16.to_le_bytes());
-        global.extend_from_slice(&4u16.to_le_bytes());
-        global.extend_from_slice(&0u32.to_le_bytes());
-        global.extend_from_slice(&0u32.to_le_bytes());
-        global.extend_from_slice(&65_535u32.to_le_bytes());
-        global.extend_from_slice(&LINKTYPE_RAW.to_le_bytes());
+        let mut global = format.header();
         if compressed {
             global = compress(&global).map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -152,6 +277,7 @@ impl Pcap {
                 file,
                 pending: Vec::new(),
                 threshold,
+                format,
                 compressed,
                 flows: HashMap::new(),
             };
@@ -240,15 +366,9 @@ impl Inner {
     /// Adds `packets` as records with the current time to the pending bytes, and writes them out once they reach the
     /// threshold.
     async fn emit(&mut self, packets: &[Vec<u8>]) {
-        let (sec, usec) = now();
+        let time = now();
         for packet in packets {
-            self.pending.extend_from_slice(&sec.to_le_bytes());
-            self.pending.extend_from_slice(&usec.to_le_bytes());
-            self.pending
-                .extend_from_slice(&(packet.len() as u32).to_le_bytes());
-            self.pending
-                .extend_from_slice(&(packet.len() as u32).to_le_bytes());
-            self.pending.extend_from_slice(packet);
+            self.format.put_record(&mut self.pending, time, packet);
         }
         if self.pending.len() >= self.threshold {
             self.flush().await;
@@ -708,6 +828,64 @@ mod tests {
         assert_eq!(u16::from_be_bytes([packets[0][20], packets[0][21]]), 45678);
         assert_eq!(&packets[1][12..16], &[203, 0, 113, 7]);
         assert_eq!(u16::from_be_bytes([packets[1][20], packets[1][21]]), 64300);
+    }
+
+    #[test]
+    fn the_name_chooses_the_format() {
+        for (name, format) in [
+            ("a.pcap", Format::Pcap),
+            ("a.pcap.zst", Format::Pcap),
+            ("a", Format::Pcap),
+            ("a.pcapng", Format::PcapNg),
+            ("a.pcapng.zst", Format::PcapNg),
+        ] {
+            assert_eq!(Format::of(Path::new(name)), format, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pcapng_names_the_version_and_holds_the_packets() {
+        let path = std::env::temp_dir().join("iris-pcapng-test.pcapng");
+        let pcap = Pcap::open(&path, 0).await.unwrap();
+        let server: SocketAddr = "203.0.113.7:64300".parse().unwrap();
+        let local: SocketAddr = "192.168.1.2:45678".parse().unwrap();
+        let port = pcap.connection(local, server, Transport::Udp).await;
+        // Lengths that need padding and that do not.
+        let payloads: [&[u8]; 2] = [b"12345", b"1234"];
+        for payload in payloads {
+            pcap.write(port, true, payload).await;
+        }
+        pcap.flush().await;
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let le32 = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let mut blocks = Vec::new();
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            let length = le32(&rest[4..]) as usize;
+            assert_eq!(length % PCAPNG_ALIGNMENT, 0);
+            assert_eq!(le32(&rest[length - 4..]) as usize, length);
+            blocks.push((le32(rest), &rest[8..length - 4]));
+            rest = &rest[length..];
+        }
+        let kinds: Vec<_> = blocks.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                PCAPNG_SECTION_HEADER,
+                PCAPNG_INTERFACE,
+                PCAPNG_PACKET,
+                PCAPNG_PACKET
+            ]
+        );
+        let version = format!("Iris {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(&blocks[0].1[20..20 + version.len()], version.as_bytes());
+        for ((_, block), payload) in blocks[2..].iter().zip(payloads) {
+            let length = le32(&block[12..]) as usize;
+            assert_eq!(length, IPV4_HEADER_LEN + UDP_HEADER_LEN + payload.len());
+            assert!(block[20..20 + length].ends_with(payload));
+        }
     }
 
     /// How many zstd frames `bytes` holds (each starts with the zstd magic number).

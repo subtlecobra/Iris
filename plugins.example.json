@@ -1,0 +1,9 @@
+{
+  "plugins": [
+    {
+      "name": "limiter",
+      "enabled": true,
+      "config": { "id": 45, "limit": 3, "direction": "to_client" }
+    }
+  ]
+}

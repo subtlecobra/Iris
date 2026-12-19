@@ -68,6 +68,27 @@ pub fn frame_message(id: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The messages of an area that is exactly whole messages; `None` for anything else.
+pub fn split(area: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+    let mut reader = Reader::new(area);
+    let mut messages = Vec::new();
+    while reader.left() > 0 {
+        let id = u32::try_from(reader.varint()?).ok()?;
+        let low = reader.u8()?;
+        let high = reader.varint()?;
+        let length = usize::try_from(high << 8).ok()? | usize::from(low);
+        messages.push((id, reader.take(length)?));
+    }
+    Some(messages)
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The message id of `EntityRemoteMethod`.
+pub const MSG_ENTITY_REMOTE_METHOD: u32 = 18;
+
 /// An `EntityRemoteMethod` in either direction: `[u64 entity][varint method][varint length][args]`.
 pub fn parse_remote_method(payload: &[u8]) -> Option<(u64, u32, Vec<u8>)> {
     let mut r = Reader::new(payload);
@@ -76,6 +97,15 @@ pub fn parse_remote_method(payload: &[u8]) -> Option<(u64, u32, Vec<u8>)> {
     let length = usize::try_from(r.varint()?).ok()?;
     let args = r.take(length)?.to_vec();
     (r.left() == 0).then_some((entity, method, args))
+}
+
+/// The payload of an `EntityRemoteMethod`, as `parse_remote_method` reads it.
+pub fn remote_method(entity: u64, method: u32, args: &[u8]) -> Vec<u8> {
+    let mut out = entity.to_le_bytes().to_vec();
+    put_varint(&mut out, u64::from(method));
+    put_varint(&mut out, args.len() as u64);
+    out.extend_from_slice(args);
+    out
 }
 
 /// CRC-32C (Castagnoli), as packets and class and port keys use it.
@@ -88,4 +118,26 @@ pub fn crc32c(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_reads_whole_messages_only() {
+        let long = vec![7; 300];
+        let area = [frame_message(5, &[1, 2]), frame_message(300, &long)].concat();
+        assert_eq!(
+            split(&area),
+            Some(vec![(5, &[1u8, 2][..]), (300, &long[..])])
+        );
+        assert_eq!(split(&area[..area.len() - 1]), None);
+    }
+
+    #[test]
+    fn a_remote_method_call_round_trips() {
+        let payload = remote_method(9, 230, &[1, 2]);
+        assert_eq!(parse_remote_method(&payload), Some((9, 230, vec![1, 2])));
+    }
 }

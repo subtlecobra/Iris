@@ -11,7 +11,7 @@ anything that comes from the game.
 ## Publishing rules (public repository)
 
 - Never commit game code, assets, data, extracted or decompiled material (protos, class/variable/method name tables,
-  database dumps, function addresses or decompiler output), captures (`.pcap`, `.pcap.zst`), logs, tokens, account data,
+  database dumps, function addresses or decompiler output), captures (`.pcap`, `.pcapng`, `.zst`), logs, tokens, account data,
   real certificates or keys. The only keys in the tree are the throwaway test fixtures in `tests/fixtures`.
 - Message layouts go in as short, observed descriptions (field numbers, sizes, what was seen), with no text copied from
   the game. Keep the "observed" and "inferred" labels honest.
@@ -34,5 +34,5 @@ anything that comes from the game.
 
 Every release follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), in `Cargo.toml`: patch for a
 backwards compatible fix, minor for backwards compatible functionality, major for an incompatible change (flags,
-environment variables, rule file format). While the version is 0.y.z, an incompatible change increases the minor
-version. Work that is not committed yet carries a release candidate version (`X.Y.Z-rc.N`).
+environment variables, plugins file format, plugin API). While the version is 0.y.z, an incompatible change increases
+the minor version. Work that is not committed yet carries a release candidate version (`X.Y.Z-rc.N`).
