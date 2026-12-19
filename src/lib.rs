@@ -12,7 +12,7 @@
 //! the UDP side can reach it.
 //!
 //! The endpoint channel (`endpoint.rs`, `address_swap.rs`): it relays the game's gRPC, and in what the game sends (its
-//! analytics) puts the real shard's address back where the game names the proxy's.
+//! analytics) puts the real shard's address back where the game names the proxy's. Plugins can change the responses.
 //!
 //! The library is there for plugins kept outside this repository: a program of their own offers them to [`run`].
 //!
@@ -42,8 +42,10 @@
 //! ```
 
 mod address_swap;
+mod config;
 mod curve;
 mod endpoint;
+mod grpc_body;
 mod hub;
 mod hub_messages;
 mod nub;
@@ -70,10 +72,10 @@ use crate::{
         DISCONNECT_ACK, FLAG_COMPRESSED, FLAG_ENCRYPTED, FLAG_PLAINTEXT, HEADER_LEN, MAGIC,
         MAX_BODY, PING, PONG, REPLICATION_ACK, REPLICATION_DATA,
     },
-    plugin::{Direction, Outcome, PluginKind, Plugins},
+    plugin::{Direction, Outcome, PluginKind, Plugins, PluginsFile},
     wire::{split, to_hex, Reader},
 };
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use pcap::{Flow as PcapFlow, Pcap, Transport};
 use tokio::{net::UdpSocket, sync::Mutex, time::Instant};
 
@@ -85,7 +87,7 @@ const REQUEST_MAGIC_EXTENDED: u32 = 0x794f_de53;
 /// The extended request carries a 16-byte value after its service id.
 const EXTENDED_VALUE_LEN: usize = 16;
 const DATAGRAM_MAX: usize = 4096;
-/// How often the plugins file is checked for a change.
+/// How often the file that names the plugins is checked for a change.
 const PLUGINS_RELOAD: Duration = Duration::from_secs(1);
 /// How many of a TCP client's first bytes the debug log shows, and how long it waits for them.
 const SECONDS_PER_MINUTE: u64 = 60;
@@ -112,6 +114,10 @@ const STATS_EVERY: Duration = Duration::from_secs(30);
     about = "Relays a game client to a hub and a shard and shows the messages to plugins that can change them"
 )]
 struct Args {
+    /// A configuration file (TOML): any of these options by its long name, and `[[plugins]]`. Options given here or in the
+    /// environment come before it.
+    #[arg(long, env = "IRIS_CONFIG")]
+    config: Option<PathBuf>,
     /// The address to listen on for the client's shard channel.
     #[arg(long, default_value = "127.0.0.1:40091", env = "IRIS_LISTEN")]
     listen: SocketAddr,
@@ -150,7 +156,8 @@ struct Args {
     /// A certificate the proxy trusts when it connects out — the hub's self-signed certificate and any CA — repeatable.
     #[arg(long, env = "IRIS_CA")]
     ca: Vec<PathBuf>,
-    /// The plugins file (JSON): which plugins to use and their settings, reloaded when it changes.
+    /// The plugins file (JSON): which plugins to use and their settings, reloaded when it changes. Used instead of the
+    /// configuration file's `[[plugins]]`.
     #[arg(long, env = "IRIS_PLUGINS")]
     plugins: Option<PathBuf>,
     /// Write every message seen to this file, one line each.
@@ -268,7 +275,8 @@ struct Shared {
     /// The `--shard` fallback, for when no join has come through the hub yet.
     fallback: Option<String>,
     sessions: Mutex<HashMap<SocketAddr, Arc<Mutex<Session>>>>,
-    plugins: Mutex<Plugins>,
+    /// A plain mutex, never held across an await, so response bodies can use it while they are polled.
+    plugins: std::sync::Mutex<Plugins>,
     log: Mutex<Option<tokio::fs::File>>,
     full: bool,
     /// Set with `--debug`: the verbose per-connection and per-packet lines.
@@ -347,6 +355,12 @@ fn plaintext_with_header(header: &[u8], body: &[u8]) -> Vec<u8> {
 }
 
 impl Shared {
+    fn plugins(&self) -> std::sync::MutexGuard<'_, Plugins> {
+        self.plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     async fn note(&self, line: String) {
         self.emit(line).await;
     }
@@ -567,7 +581,8 @@ impl Shared {
             .is_some_and(|current| Arc::ptr_eq(current, session))
         {
             sessions.remove(&client);
-            for line in self.plugins.lock().await.session_ended(client) {
+            let notes = self.plugins().session_ended(client);
+            for line in notes {
                 self.note(format!("plugin {line}")).await;
             }
         }
@@ -846,11 +861,7 @@ impl Shared {
                     ))
                     .await;
                 }
-                outcome = self
-                    .plugins
-                    .lock()
-                    .await
-                    .apply(client, direction, &messages);
+                outcome = self.plugins().apply(client, direction, &messages);
             }
             None => {
                 self.message(format!(
@@ -984,7 +995,10 @@ async fn receive(listener: &UdpSocket, buffer: &mut [u8]) -> std::io::Result<(us
 /// with the same name the first is used.
 #[tokio::main]
 pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
-    let args = Args::parse();
+    let matches = config::matches(&Args::command(), std::env::args_os().collect())?;
+    let args = Args::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+    let own_plugins = args.plugins.clone().map(PluginsFile::Own);
+    let plugins_file = own_plugins.or(args.config.clone().map(PluginsFile::Config));
     if args.hub.is_none() && args.shard.is_none() && args.endpoint.is_none() {
         return Err(
             "pass --shard (the shard to relay to), --hub (the hub to relay the game's hub connection through), or --endpoint (the endpoint to relay the game's gRPC through)"
@@ -999,8 +1013,8 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
                 .into(),
         );
     }
-    let plugins = match &args.plugins {
-        Some(path) => Plugins::load(path, &kinds)?,
+    let plugins = match &plugins_file {
+        Some(file) => Plugins::load(file, &kinds)?,
         None => Plugins::default(),
     };
     let log = match &args.log {
@@ -1037,7 +1051,7 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
         shard: std::sync::Mutex::new(None),
         fallback: args.shard.clone(),
         sessions: Mutex::new(HashMap::new()),
-        plugins: Mutex::new(plugins),
+        plugins: std::sync::Mutex::new(plugins),
         log: Mutex::new(log),
         full: args.full,
         debug: args.debug,
@@ -1110,7 +1124,7 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
         "iris: {}{} ({}{hub_note}{endpoint_note})",
         args.listen,
         shard_note,
-        shared.plugins.lock().await.describe()
+        shared.plugins().describe()
     );
 
     {
@@ -1136,25 +1150,25 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
         });
     }
 
-    if let Some(path) = args.plugins.clone() {
+    if let Some(file) = plugins_file {
         let shared = shared.clone();
         tokio::spawn(async move {
-            let mut seen = std::fs::metadata(&path)
+            let mut seen = std::fs::metadata(file.path())
                 .and_then(|meta| meta.modified())
                 .ok();
             loop {
                 tokio::time::sleep(PLUGINS_RELOAD).await;
-                let modified = std::fs::metadata(&path)
+                let modified = std::fs::metadata(file.path())
                     .and_then(|meta| meta.modified())
                     .ok();
                 if modified != seen {
                     seen = modified;
-                    match Plugins::load(&path, &kinds) {
+                    match Plugins::load(&file, &kinds) {
                         Ok(plugins) => {
                             shared
-                                .note(format!("plugins file reloaded, {}", plugins.describe()))
+                                .note(format!("plugins reloaded, {}", plugins.describe()))
                                 .await;
-                            *shared.plugins.lock().await = plugins;
+                            *shared.plugins() = plugins;
                         }
                         Err(error) => shared.note(format!("plugins not reloaded: {error}")).await,
                     }
@@ -1209,7 +1223,7 @@ mod tests {
             shard: Default::default(),
             fallback: None,
             sessions: Default::default(),
-            plugins: Mutex::new(plugins),
+            plugins: std::sync::Mutex::new(plugins),
             log: Default::default(),
             full: false,
             debug: false,

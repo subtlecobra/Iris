@@ -17,7 +17,8 @@ relays it to the servers you name, lets plugins change the messages and writes a
   connection.
 - **Shard channel (UDP):** takes part in the key exchange as one end of each side, opens each encrypted packet, shows
   its messages to your plugins and seals it again for the other side.
-- **Plugins:** Rust code that can drop, replace, insert and answer shard messages (see [Plugins](#plugins)).
+- **Plugins:** Rust code that can drop, replace, insert and answer shard messages, and replace the endpoint's responses (see
+  [Plugins](#plugins)).
 - **Capture:** a pcapng of the decrypted traffic (`--pcap`; a `.zst` name writes zstd frames, readable while Iris runs). It
   names the Iris version that wrote it, which Wireshark shows in Statistics > Capture File Properties. A name ending in
   `.pcap` or `.pcap.zst` writes the older pcap format, which has no place for the version.
@@ -43,20 +44,42 @@ installed:
 scripts/build-windows.sh                    # writes target/windows/x86_64-pc-windows-gnu/release/iris.exe
 ```
 
+## Configuration file
+
+Instead of a long command line, put the settings in a TOML file and run `iris --config iris.toml`
+(see [`iris.example.toml`](iris.example.toml)). It can hold every option under its long name, and the plugins:
+
+```toml
+hub = "<real hub host:port>"
+endpoint = "<real endpoint host:port>"
+cert = "certs/server.crt"
+key = "certs/server.key"
+pcap = "iris.pcapng.zst"
+
+[[plugins]]
+name = "limiter"
+config = { id = 45, limit = 3 }
+```
+
+An option on the command line comes first, then its environment variable, then the file. Paths are relative to the directory
+Iris is started in.
+
 ## Plugins
 
 A plugin is a Rust type that implements `Plugin` (`src/plugin.rs`). It is shown each shard message, in both directions, and
 says what to do through `Actions`: drop it, replace its payload, insert messages before or after it, answer the side it
-came from, or write a line to the log. [`src/plugins/limiter.rs`](src/plugins/limiter.rs) is a complete example.
+came from, or write a line to the log. It can also ask for the responses to chosen gRPC calls of the endpoint channel
+(`wants_call`) and replace their messages (`on_response`). [`src/plugins/limiter.rs`](src/plugins/limiter.rs) is a complete example.
 
-Plugins are compiled in, and a JSON file chooses the ones to use, in order, with their settings
-(see [`plugins.example.json`](plugins.example.json)):
+Plugins are compiled in. `[[plugins]]` in the configuration file chooses the ones to use, in order, with their settings, or a
+JSON file of their own (see [`plugins.example.json`](plugins.example.json)), which is used instead when both are given:
 
 ```sh
 target/release/iris --plugins plugins.example.json ...
 ```
 
-Iris reads the file again when it changes, so settings and `enabled` apply while it runs; the plugins then start afresh.
+Iris reads the file again when it changes, so plugin settings and `enabled` apply while it runs; the plugins then start
+afresh. The other settings of the configuration file need a restart.
 New plugin code needs a rebuild and a restart.
 
 To keep plugins out of this repository, make a crate that depends on this one and offers them to `iris::run`; it takes the

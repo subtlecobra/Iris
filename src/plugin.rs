@@ -1,4 +1,5 @@
-//! The plugins: Rust code that sees each message of the shard channel's reliable layer and may change the traffic.
+//! The plugins: Rust code that sees each message of the shard channel's reliable layer, and the responses to the gRPC calls it
+//! asks for, and may change them.
 //!
 //! A plugin implements [`Plugin`] and is offered to [`crate::run`] as a [`PluginKind`]. The plugins file (`--plugins`)
 //! names the ones to use, in order, with their settings:
@@ -7,18 +8,21 @@
 //! { "plugins": [ { "name": "limiter", "enabled": true, "config": { "id": 45, "limit": 3 } } ] }
 //! ```
 //!
+//! The configuration file (`config.rs`) can hold the same as `[[plugins]]` instead.
+//!
 //! The file is read again when it changes, which makes every plugin anew: what they remembered is gone.
 
 use std::{
     borrow::Cow,
     net::SocketAddr,
     panic::{catch_unwind, AssertUnwindSafe},
+    path::{Path, PathBuf},
 };
 
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 
-use crate::wire::frame_message;
+use crate::{config, wire::frame_message};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +97,41 @@ impl Actions {
     }
 }
 
+/// One message of the response to a gRPC call the game made to the endpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct CallResponse<'a> {
+    /// The game's connection.
+    pub client: SocketAddr,
+    /// The call: `/package.Service/Method`.
+    pub path: &'a str,
+    /// The protobuf message, decompressed, as the plugins before this one left it.
+    pub message: &'a [u8],
+}
+
+/// What a plugin wants done about the response message it was shown. Nothing asked for, it passes as it is.
+#[derive(Debug, Default)]
+pub struct ResponseActions {
+    message: Option<Vec<u8>>,
+    notes: Vec<String>,
+}
+
+impl ResponseActions {
+    /// The response goes on with this message.
+    pub fn replace(&mut self, message: Vec<u8>) {
+        self.message = Some(message);
+    }
+
+    /// A line for the console and the log.
+    pub fn note(&mut self, line: impl Into<String>) {
+        self.notes.push(line.into());
+    }
+
+    /// The message given to `replace`, for a plugin's own tests.
+    pub fn replaced(&self) -> Option<&[u8]> {
+        self.message.as_deref()
+    }
+}
+
 /// A plugin. Its calls come one at a time, for all sessions, and hold the traffic up until they return: they must be quick.
 /// One that panics is turned off until the plugins file is read again, and the message passes as if it had not been there.
 pub trait Plugin: Send {
@@ -102,7 +141,15 @@ pub trait Plugin: Send {
     }
 
     /// One message. Those split over several packets are not shown, and a resent packet's messages are shown again.
-    fn on_message(&mut self, message: &Message, actions: &mut Actions);
+    fn on_message(&mut self, _message: &Message, _actions: &mut Actions) {}
+
+    /// Whether `on_response` is called for the responses to calls of this path (`/package.Service/Method`).
+    fn wants_call(&self, _path: &str) -> bool {
+        false
+    }
+
+    /// One message of a response. A call that streams its response has several, each shown as it comes.
+    fn on_response(&mut self, _response: &CallResponse, _actions: &mut ResponseActions) {}
 
     /// The session of `client` ended: a place to forget what was kept for it.
     fn on_session_end(&mut self, _client: SocketAddr) {}
@@ -134,9 +181,33 @@ impl PluginKind {
     }
 }
 
+/// Where the plugins to use are named.
+#[derive(Clone, Debug)]
+pub(crate) enum PluginsFile {
+    /// The plugins file (JSON).
+    Own(PathBuf),
+    /// The configuration file (TOML), among the other settings.
+    Config(PathBuf),
+}
+
+impl PluginsFile {
+    pub fn path(&self) -> &Path {
+        match self {
+            PluginsFile::Own(path) | PluginsFile::Config(path) => path,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    plugins: Vec<Entry>,
+}
+
+/// The part of the configuration file that is read here.
+#[derive(Deserialize)]
+struct ConfigSettings {
+    #[serde(default)]
     plugins: Vec<Entry>,
 }
 
@@ -199,17 +270,27 @@ pub(crate) struct Outcome {
 }
 
 impl Plugins {
-    pub fn load(path: &std::path::Path, kinds: &[PluginKind]) -> Result<Self, String> {
-        std::fs::read_to_string(path)
+    pub fn load(file: &PluginsFile, kinds: &[PluginKind]) -> Result<Self, String> {
+        std::fs::read_to_string(file.path())
             .map_err(|e| e.to_string())
-            .and_then(|text| Self::parse(&text, kinds))
-            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|text| match file {
+                PluginsFile::Own(_) => Self::parse(&text, kinds),
+                PluginsFile::Config(_) => {
+                    let settings: ConfigSettings = config::parse(&text)?;
+                    Self::build(settings.plugins, kinds)
+                }
+            })
+            .map_err(|e| format!("{}: {e}", file.path().display()))
     }
 
     pub fn parse(text: &str, kinds: &[PluginKind]) -> Result<Self, String> {
         let settings: Settings = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        Self::build(settings.plugins, kinds)
+    }
+
+    fn build(entries: Vec<Entry>, kinds: &[PluginKind]) -> Result<Self, String> {
         let mut loaded = Vec::new();
-        for entry in settings.plugins {
+        for entry in entries {
             let Some(kind) = kinds.iter().find(|kind| kind.name == entry.name) else {
                 let known: Vec<_> = kinds.iter().map(|kind| kind.name).collect();
                 return Err(format!(
@@ -314,6 +395,51 @@ impl Plugins {
         }
         outcome.area = changed.then_some(area);
         outcome
+    }
+
+    /// Whether a plugin in use wants the responses to calls of `path`.
+    pub fn wants_call(&mut self, path: &str) -> bool {
+        let mut wanted = false;
+        for loaded in &mut self.loaded {
+            // A panic here turns the plugin off too; only the panic's own message says so.
+            loaded.guarded(&mut Vec::new(), |plugin| wanted |= plugin.wants_call(path));
+        }
+        wanted
+    }
+
+    /// Shows one response message to the plugins. Returns the new one when it changed, and lines for the log.
+    pub fn response(
+        &mut self,
+        client: SocketAddr,
+        path: &str,
+        message: &[u8],
+    ) -> (Option<Vec<u8>>, Vec<String>) {
+        let mut changed: Option<Vec<u8>> = None;
+        let mut notes = Vec::new();
+        for loaded in &mut self.loaded {
+            let response = CallResponse {
+                client,
+                path,
+                message: changed.as_deref().unwrap_or(message),
+            };
+            let mut actions = ResponseActions::default();
+            let finished = loaded.guarded(&mut notes, |plugin| {
+                if plugin.wants_call(path) {
+                    plugin.on_response(&response, &mut actions);
+                }
+            });
+            if !finished {
+                continue;
+            }
+            for what in actions.notes {
+                notes.push(format!("{}: {path}: {what}", loaded.name));
+            }
+            if let Some(new) = actions.message {
+                notes.push(format!("{}: {path}: response replaced", loaded.name));
+                changed = Some(new);
+            }
+        }
+        (changed, notes)
     }
 
     /// Tells the plugins that the session of `client` ended. Returns lines for the log.
@@ -469,9 +595,32 @@ mod tests {
     }
 
     #[test]
-    fn the_example_file_loads() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins.example.json");
-        let plugins = Plugins::load(&path, &crate::plugins::bundled()).unwrap();
-        assert_eq!(plugins.describe(), "plugins: limiter");
+    fn the_example_files_load() {
+        let example = |name| Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        let load = |file| Plugins::load(&file, &crate::plugins::bundled()).unwrap();
+        let own = load(PluginsFile::Own(example("plugins.example.json")));
+        assert_eq!(own.describe(), "plugins: limiter");
+        // There it is turned off.
+        let config = load(PluginsFile::Config(example("iris.example.toml")));
+        assert_eq!(config.describe(), "no plugins");
+    }
+
+    #[test]
+    fn the_configuration_file_can_hold_the_plugins() {
+        let path = std::env::temp_dir().join(format!("iris-plugins-{}.toml", std::process::id()));
+        let file = PluginsFile::Config(path.clone());
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Plugins::load(&file, &crate::plugins::bundled()).map(|plugins| plugins.describe())
+        };
+        let with = load(
+            "debug = true\n[[plugins]]\nname = \"limiter\"\nconfig = { id = 45, limit = 3, direction = \"to_client\" }",
+        );
+        let without = load("debug = true");
+        let wrong = load("[[plugins]]\nname = \"limiter\"\nconfig = { id = \"x\" }");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(with.unwrap(), "plugins: limiter");
+        assert_eq!(without.unwrap(), "no plugins");
+        assert!(wrong.unwrap_err().contains("plugin limiter: config:"));
     }
 }

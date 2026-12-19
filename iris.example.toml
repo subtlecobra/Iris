@@ -1,0 +1,29 @@
+# Settings for `iris --config iris.toml`. Every option of `iris --help` can be here under its long name.
+# The command line and the IRIS_* environment variables come before this file.
+# Paths are relative to the directory Iris is started in.
+
+# The real servers.
+hub = "hub.example.net:8000"
+endpoint = "endpoint.example.net:443"
+# shard = "192.0.2.1:64300"         # only for when no join has come through the hub yet
+
+# Where the game connects. These are the defaults; the first two also take a list: ["127.0.0.1:8000", "[::1]:8000"]
+hub-listen = "127.0.0.1:8000"
+endpoint-listen = "127.0.0.1:8443"
+listen = "127.0.0.1:40091"
+
+# From scripts/make-certs.sh.
+cert = "certs/server.crt"
+key = "certs/server.key"
+# ca = ["hub.crt"]                  # more certificates to trust when connecting to the real servers
+
+pcap = "iris.pcapng.zst"
+# no-pcap = true
+# log = "iris.log"
+# debug = true
+
+# The plugins, in the order they see each message. Iris applies changes here while it runs; the rest needs a restart.
+[[plugins]]
+name = "limiter"
+enabled = false
+config = { id = 45, limit = 3, direction = "to_client" }

@@ -34,5 +34,5 @@ anything that comes from the game.
 
 Every release follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), in `Cargo.toml`: patch for a
 backwards compatible fix, minor for backwards compatible functionality, major for an incompatible change (flags,
-environment variables, plugins file format, plugin API). While the version is 0.y.z, an incompatible change increases
+environment variables, configuration and plugins file formats, plugin API). While the version is 0.y.z, an incompatible change increases
 the minor version. Work that is not committed yet carries a release candidate version (`X.Y.Z-rc.N`).

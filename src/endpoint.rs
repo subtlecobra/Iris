@@ -4,7 +4,8 @@
 //! `Assignment.endpoint` rewritten to point the client at our hub listen address. The proxy shows the `--cert`/`--key`
 //! certificate towards the game (the client trusts it, placed in the folder the game reads) and verifies the endpoint's
 //! certificate against the OS root store and the `--ca` certificates. Every request body goes through
-//! `address_swap`, so what the game reports (its analytics) names the real shard, not the proxy's shard address.
+//! `address_swap`, so what the game reports (its analytics) names the real shard, not the proxy's shard address. The
+//! response messages of the calls a plugin wants are shown to it as they come.
 
 use std::{
     net::SocketAddr,
@@ -16,6 +17,7 @@ use std::{
 use bytes::Bytes;
 use http::{header::CONTENT_LENGTH, request::Builder as RequestBuilder};
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use hyper::body::Body as _;
 use hyper::{
     body::Incoming, client::conn::http2 as client_http2, server::conn::http2 as server_http2,
     service::service_fn, Request, Response,
@@ -26,7 +28,8 @@ use tokio::{net::TcpListener, sync::Mutex};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::{
-    address_swap::{self, SwapBody, SwapSource, GRPC_ENCODING_GZIP, GRPC_ENCODING_HEADER},
+    address_swap,
+    grpc_body::{is_gzip, BoxError, MessageBody, Rewrite},
     hub, Shared, Stats,
 };
 
@@ -44,9 +47,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// answer may take before the connection counts as dead.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(120);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// An error any of the proxy's sources (io, tls, hyper) can become.
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The endpoint the game's gRPC is relayed to, and the hub address to name in the rewritten assignment.
 #[derive(Clone)]
@@ -199,6 +199,13 @@ async fn handle_request(
     } else {
         body.map_err(|error| Box::new(error) as BoxError).boxed()
     };
+    // A response that is only headers has no message, and must stay one: its status is in them.
+    if body.is_end_stream() || !shared.plugins().wants_call(&path) {
+        return Ok(Response::from_parts(parts, body));
+    }
+    parts.headers.remove(CONTENT_LENGTH);
+    let rewrite = plugin_rewrite(&shared, peer, path);
+    let body = MessageBody::new(body, is_gzip(&parts.headers), rewrite).boxed();
     Ok(Response::from_parts(parts, body))
 }
 
@@ -293,14 +300,7 @@ async fn forward(
 ) -> Result<Response<Incoming>, BoxError> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_string();
-    let gzip = parts
-        .headers
-        .get(GRPC_ENCODING_HEADER)
-        .is_some_and(|value| {
-            value
-                .as_bytes()
-                .eq_ignore_ascii_case(GRPC_ENCODING_GZIP.as_bytes())
-        });
+    let gzip = is_gzip(&parts.headers);
     // HTTP/2 carries the scheme and authority in the request's URI: the real endpoint's, not the proxy's.
     let target = format!(
         "https://{}{}",
@@ -316,7 +316,7 @@ async fn forward(
     {
         builder = builder.header(name, value);
     }
-    let body = SwapBody::new(body, gzip, swap_source(shared, peer, path));
+    let body = MessageBody::new(body, gzip, swap_rewrite(shared, peer, path));
     let request = builder.body(body.boxed())?;
     let mut sender = endpoint_sender(upstream, shared, peer).await?;
     match sender.try_send_request(request).await {
@@ -332,27 +332,42 @@ async fn forward(
     }
 }
 
-/// The replacements for one request from `peer` to `path`: the proxy's shard address to the shard the hub last named (none
-/// while there is none), with a note each time a message is changed.
-fn swap_source(shared: &Arc<Shared>, peer: SocketAddr, path: String) -> Arc<SwapSource> {
-    let (reader, noter) = (shared.clone(), shared.clone());
-    Arc::new(SwapSource {
-        swaps: Box::new(move || {
-            reader
-                .current_shard()
-                .map(|real| address_swap::address_swaps(reader.listen, &real))
-                .unwrap_or_default()
-        }),
-        on_swap: Box::new(move || {
-            let (shared, path) = (noter.clone(), path.clone());
-            tokio::spawn(async move {
-                shared
-                    .note(format!(
-                        "endpoint {peer}: {path}: the proxy's shard address replaced by the real shard's"
-                    ))
-                    .await
-            });
-        }),
+/// Writes `lines` to the log from inside a poll, which cannot wait for it.
+fn note_later(shared: &Arc<Shared>, lines: Vec<String>) {
+    if lines.is_empty() {
+        return;
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        for line in lines {
+            shared.note(line).await;
+        }
+    });
+}
+
+/// Rewrites the messages of one request from `peer` to `path`: the proxy's shard address becomes the shard the hub last
+/// named (read for every message, as the shard changes), with a note each time a message is changed.
+fn swap_rewrite(shared: &Arc<Shared>, peer: SocketAddr, path: String) -> Rewrite {
+    let shared = shared.clone();
+    Box::new(move |message| {
+        let swaps = address_swap::address_swaps(shared.listen, &shared.current_shard()?);
+        let swapped = address_swap::swap_message(message, &swaps)?;
+        let line = format!(
+            "endpoint {peer}: {path}: the proxy's shard address replaced by the real shard's"
+        );
+        note_later(&shared, vec![line]);
+        Some(swapped)
+    })
+}
+
+/// Shows the messages of one response to the plugins.
+fn plugin_rewrite(shared: &Arc<Shared>, peer: SocketAddr, path: String) -> Rewrite {
+    let shared = shared.clone();
+    Box::new(move |message| {
+        let (rewritten, notes) = shared.plugins().response(peer, &path, message);
+        let lines = notes.into_iter().map(|line| format!("plugin {line}"));
+        note_later(&shared, lines.collect());
+        rewritten
     })
 }
 
@@ -461,6 +476,7 @@ fn encode_endpoint(host: &str, port: u16) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::{CallResponse, Plugin, PluginKind, Plugins, ResponseActions};
 
     /// A length-delimited proto field: `number` with wire type 2, value `value`.
     fn length_field(number: u64, value: &[u8]) -> Vec<u8> {
@@ -605,8 +621,9 @@ mod tests {
         assert_eq!(out, framed);
     }
 
-    const EARLY_PART: &[u8] = b"EARLYPART";
-    const LATE_PART: &[u8] = b"LATEPART";
+    /// Each part is one gRPC message.
+    const EARLY_PART: &[u8] = b"\0\0\0\0\x09EARLYPART";
+    const LATE_PART: &[u8] = b"\0\0\0\0\x08LATEPART";
     /// Longer than the proxy needs to pass on the early part, so the late one comes on its own.
     const LATE_AFTER: Duration = Duration::from_millis(200);
     /// Time enough for the endpoint's goodbye to arrive, with the late part still to come.
@@ -654,6 +671,10 @@ mod tests {
         /// With `retire`, the endpoint says goodbye on a connection as soon as it has one request on it, as a front end
         /// does when it moves its clients to another server: that request is still answered, but no other is taken.
         async fn start(name: &str, retire: bool) -> Self {
+            Self::start_with(name, retire, Plugins::default()).await
+        }
+
+        async fn start_with(name: &str, retire: bool, plugins: Plugins) -> Self {
             let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
             let (cert, key) = (fixtures.join("server.crt"), fixtures.join("server.key"));
             let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -700,7 +721,7 @@ mod tests {
                 shard: Default::default(),
                 fallback: None,
                 sessions: Default::default(),
-                plugins: Default::default(),
+                plugins: std::sync::Mutex::new(plugins),
                 log: Default::default(),
                 full: false,
                 debug: false,
@@ -769,6 +790,44 @@ mod tests {
             let count = |part: &[u8]| bytes.windows(part.len()).filter(|at| *at == part).count();
             (count(EARLY_PART), count(LATE_PART))
         }
+    }
+
+    /// Changes the early part of the responses to `/service/Call`.
+    struct ChangeEarly;
+
+    impl Plugin for ChangeEarly {
+        fn wants_call(&self, path: &str) -> bool {
+            path == "/service/Call"
+        }
+
+        fn on_response(&mut self, response: &CallResponse, actions: &mut ResponseActions) {
+            if response.message == b"EARLYPART" {
+                actions.replace(b"CHANGED".to_vec());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plugin_changes_a_response_message_while_the_call_goes_on() {
+        let kinds = [PluginKind::new("change", |_: serde_json::Value| {
+            Ok(ChangeEarly)
+        })];
+        let plugins = Plugins::parse(r#"{"plugins":[{"name":"change"}]}"#, &kinds).unwrap();
+        let relay = Relay::start_with("plugin", false, plugins).await;
+        let request = Request::post("https://localhost/service/Call")
+            .body(Full::new(Bytes::from(grpc(Vec::new()))))
+            .unwrap();
+        let response = relay.game.clone().send_request(request).await.unwrap();
+        let started = std::time::Instant::now();
+        let mut body = response.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first, grpc(b"CHANGED".to_vec()));
+        assert!(started.elapsed() < LATE_AFTER, "it waited for the end");
+        let rest = body.collect().await.unwrap();
+        assert_eq!(rest.trailers().unwrap()[GRPC_STATUS_HEADER], "0");
+        assert_eq!(rest.to_bytes(), LATE_PART);
+        // The capture has what the endpoint sent.
+        assert_eq!(relay.recorded().await, (1, 1));
     }
 
     #[tokio::test]
