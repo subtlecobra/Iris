@@ -74,6 +74,7 @@ mod tests {
         Plugins::parse(
             r#"{"plugins":[{"name":"limiter","config":{"id":45,"limit":1,"direction":"to_client"}}]}"#,
             &[kind()],
+            "".as_ref(),
         )
         .unwrap()
     }

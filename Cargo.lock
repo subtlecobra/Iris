@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "iris"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "blake2",
@@ -554,6 +554,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "iris-plugin",
+ "libloading",
  "lz4_flex",
  "num-bigint",
  "num-traits",
@@ -568,6 +570,14 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "zstd",
+]
+
+[[package]]
+name = "iris-plugin"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -606,6 +616,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "lz4_flex"

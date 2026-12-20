@@ -14,7 +14,8 @@
 //! The endpoint channel (`endpoint.rs`, `address_swap.rs`): it relays the game's gRPC, and in what the game sends (its
 //! analytics) puts the real shard's address back where the game names the proxy's. Plugins can change the responses.
 //!
-//! The library is there for plugins kept outside this repository: a program of their own offers them to [`run`].
+//! A plugin is usually a file of its own, written with the `iris-plugin` crate (`plugin-api`). The library is there for a program
+//! that has plugins compiled in, which it offers to [`run`]. One that does more than run the proxy uses [`start`].
 //!
 //! ```no_run
 //! use iris::plugin::{Actions, Message, Plugin, PluginKind};
@@ -51,11 +52,14 @@ mod hub_messages;
 mod nub;
 mod pcap;
 pub mod plugin;
+mod plugin_file;
 pub mod plugins;
+mod supervised;
 pub mod wire;
 
 use std::{
     collections::HashMap,
+    ffi::OsString,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -77,7 +81,12 @@ use crate::{
 };
 use clap::{CommandFactory, FromArgMatches, Parser};
 use pcap::{Flow as PcapFlow, Pcap, Transport};
-use tokio::{net::UdpSocket, sync::Mutex, time::Instant};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::Mutex,
+    task::JoinSet,
+    time::Instant,
+};
 
 const KEYS_PER_SIDE: usize = 3;
 /// `[u32 0][u32 sequence][u32 last sequence]` in front of the messages of a ReplicationData packet.
@@ -160,6 +169,10 @@ struct Args {
     /// configuration file's `[[plugins]]`.
     #[arg(long, env = "IRIS_PLUGINS")]
     plugins: Option<PathBuf>,
+    /// The folder with the plugins that are files of their own (`lib<name>.so`, on Windows `<name>.dll`). Their code runs as part
+    /// of Iris. `plugins` beside the program when absent.
+    #[arg(long, env = "IRIS_PLUGIN_DIR")]
+    plugin_dir: Option<PathBuf>,
     /// Write every message seen to this file, one line each.
     #[arg(long, env = "IRIS_LOG")]
     log: Option<PathBuf>,
@@ -269,6 +282,8 @@ struct Shared {
     stats: Stats,
     listener: Arc<UdpSocket>,
     listen: SocketAddr,
+    /// Each hub and endpoint connection of the game holds one more of it while it is open.
+    open: Arc<()>,
     /// The shard the hub last named, as `host:port`; the UDP proxy's upstream while there is one. A plain mutex, never held
     /// across an await, so the endpoint's request bodies can read it while they are polled.
     shard: std::sync::Mutex<Option<String>>,
@@ -278,6 +293,8 @@ struct Shared {
     /// A plain mutex, never held across an await, so response bodies can use it while they are polled.
     plugins: std::sync::Mutex<Plugins>,
     log: Mutex<Option<tokio::fs::File>>,
+    /// Takes the lines for the console.
+    console: Box<dyn Fn(&str) + Send + Sync>,
     full: bool,
     /// Set with `--debug`: the verbose per-connection and per-packet lines.
     debug: bool,
@@ -425,7 +442,7 @@ impl Shared {
     async fn write(&self, line: String, console: bool) {
         let line = format!("{} {line}", clock());
         if console {
-            println!("{line}");
+            (self.console)(&line);
         }
         if let Some(file) = self.log.lock().await.as_mut() {
             use tokio::io::AsyncWriteExt;
@@ -950,23 +967,25 @@ fn join_addresses(addresses: &[SocketAddr]) -> String {
         .join(" + ")
 }
 
-/// Ends when the system asks the proxy to stop: SIGINT or SIGTERM.
+/// Ends when the system asks the program to stop: SIGINT, SIGTERM or SIGHUP (its terminal closed).
 #[cfg(unix)]
-fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+pub fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hang_up = signal(SignalKind::hangup())?;
     Ok(async move {
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
+            _ = hang_up.recv() => {}
         }
     })
 }
 
-/// Ends when the system asks the proxy to stop: Ctrl+C, Ctrl+Break, the console window closing or a shutdown.
+/// Ends when the system asks the program to stop: Ctrl+C, Ctrl+Break, the console window closing or a shutdown.
 #[cfg(windows)]
-fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+pub fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
     let (mut interrupt, mut break_key) = (ctrl_c()?, ctrl_break()?);
     let (mut close, mut shutdown) = (ctrl_close()?, ctrl_shutdown()?);
@@ -991,32 +1010,232 @@ async fn receive(listener: &UdpSocket, buffer: &mut [u8]) -> std::io::Result<(us
     }
 }
 
-/// Runs the proxy as the command line says, until it is stopped. `kinds` are the plugins the plugins file can name; of two
-/// with the same name the first is used.
+/// A program that runs Iris: what it adds to it.
+pub struct Program {
+    /// The plugins the plugins file can name; of two with the same name the first is used.
+    pub kinds: Vec<PluginKind>,
+    /// Takes each line for the console (those for the `--log` file go there too).
+    pub console: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Program {
+    /// With the lines going to the standard output.
+    pub fn new(kinds: Vec<PluginKind>) -> Self {
+        Self {
+            kinds,
+            console: Box::new(|line| println!("{line}")),
+        }
+    }
+}
+
+/// Why Iris did not start. Nothing it opened stays open.
+#[derive(Debug)]
+pub enum StartError {
+    /// The command line is wrong, or only asked for `--help` or `--version`.
+    Usage(clap::Error),
+    /// The settings or a file they name are wrong.
+    Settings(String),
+    /// An address could not be listened on.
+    Bind(SocketAddr, std::io::Error),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartError::Usage(error) => error.fmt(out),
+            StartError::Settings(error) => out.write_str(error),
+            StartError::Bind(address, error) => write!(out, "cannot listen on {address}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// Iris at work, until it is stopped or dropped.
+pub struct Running {
+    shared: Arc<Shared>,
+    /// Everything but the shard channel.
+    _tasks: JoinSet<()>,
+    /// The shard channel, which ends only when it fails.
+    shard: JoinSet<String>,
+    hub: Vec<SocketAddr>,
+    endpoint: Vec<SocketAddr>,
+}
+
+impl Running {
+    /// The addresses it listens on for the hub connection.
+    pub fn hub_addresses(&self) -> &[SocketAddr] {
+        &self.hub
+    }
+
+    /// The addresses it listens on for the endpoint connection.
+    pub fn endpoint_addresses(&self) -> &[SocketAddr] {
+        &self.endpoint
+    }
+
+    /// How many hub and endpoint connections the game has open.
+    pub fn connections(&self) -> usize {
+        Arc::strong_count(&self.shared.open) - 1
+    }
+
+    /// Ends when Iris cannot go on, with the reason.
+    pub async fn failed(&mut self) -> String {
+        match self.shard.join_next().await {
+            Some(Ok(error)) => error,
+            Some(Err(error)) => error.to_string(),
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Stops listening and writes what is left of the capture.
+    pub async fn stop(self) {
+        let shared = self.shared.clone();
+        drop(self);
+        if let Some(pcap) = &shared.pcap {
+            pcap.flush().await;
+        }
+    }
+}
+
+/// What the system says of an IPv6 address when it has no IPv6 at all (Linux, Windows).
+const NO_ADDRESS_FAMILY: [i32; 2] = [97, 10_047];
+
+/// Listens on every address. An IPv6 one is left out (and returned apart) when the machine has no IPv6, as long as there
+/// is another.
+async fn bind_all(
+    addresses: &[SocketAddr],
+) -> Result<(Vec<TcpListener>, Vec<SocketAddr>), StartError> {
+    let (mut listeners, mut left_out) = (Vec::new(), Vec::new());
+    let mut missing = None;
+    for &address in addresses {
+        match TcpListener::bind(address).await {
+            Ok(listener) => listeners.push(listener),
+            Err(error)
+                if address.is_ipv6()
+                    && (error.kind() == std::io::ErrorKind::AddrNotAvailable
+                        || error
+                            .raw_os_error()
+                            .is_some_and(|code| NO_ADDRESS_FAMILY.contains(&code))) =>
+            {
+                left_out.push(address);
+                missing = Some(StartError::Bind(address, error));
+            }
+            Err(error) => return Err(StartError::Bind(address, error)),
+        }
+    }
+    match missing {
+        Some(error) if listeners.is_empty() => Err(error),
+        _ => Ok((listeners, left_out)),
+    }
+}
+
+fn addresses_of(listeners: &[TcpListener]) -> Vec<SocketAddr> {
+    listeners
+        .iter()
+        .filter_map(|listener| listener.local_addr().ok())
+        .collect()
+}
+
+/// Runs the proxy as the command line says, until it is stopped, with `kinds` as the plugins the plugins file can name.
+pub fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
+    run_program(Program::new(kinds))
+}
+
+/// Runs the proxy as the command line says, until the system asks it to stop. As the first option, `--supervised` is for a
+/// program that starts this one (see the README).
 #[tokio::main]
-pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
-    let matches = config::matches(&Args::command(), std::env::args_os().collect())?;
-    let args = Args::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+pub async fn run_program(program: Program) -> Result<(), String> {
+    let stopped = stop_signal().map_err(|e| format!("stop signal handler: {e}"))?;
+    let mut argv: Vec<OsString> = std::env::args_os().collect();
+    if argv.get(1).is_some_and(|first| first == supervised::OPTION) {
+        argv.remove(1);
+        return supervised::run(program, argv, stopped).await;
+    }
+    let mut running = match start(program, argv).await {
+        Ok(running) => running,
+        Err(StartError::Usage(error)) => error.exit(),
+        Err(error) => return Err(error.to_string()),
+    };
+    tokio::select! {
+        error = running.failed() => Err(error),
+        _ = stopped => {
+            running.stop().await;
+            std::process::exit(0)
+        }
+    }
+}
+
+/// Starts the proxy as `argv` (the program's name first) says, and returns once it listens on all its addresses. It leaves
+/// the signals that stop a program to the caller (see [`stop_signal`]).
+pub async fn start(program: Program, argv: Vec<OsString>) -> Result<Running, StartError> {
+    let settings = StartError::Settings;
+    let Program { kinds, console } = program;
+    let matches = config::matches(&Args::command(), argv)?;
+    let args = Args::from_arg_matches(&matches).map_err(StartError::Usage)?;
     let own_plugins = args.plugins.clone().map(PluginsFile::Own);
     let plugins_file = own_plugins.or(args.config.clone().map(PluginsFile::Config));
     if args.hub.is_none() && args.shard.is_none() && args.endpoint.is_none() {
-        return Err(
+        return Err(settings(
             "pass --shard (the shard to relay to), --hub (the hub to relay the game's hub connection through), or --endpoint (the endpoint to relay the game's gRPC through)"
                 .into(),
-        );
+        ));
     }
-    if (args.hub.is_some() || args.endpoint.is_some())
-        && (args.cert.is_none() || args.key.is_none())
-    {
-        return Err(
+    let certificate = args.cert.as_deref().zip(args.key.as_deref());
+    if (args.hub.is_some() || args.endpoint.is_some()) && certificate.is_none() {
+        return Err(settings(
             "the hub and endpoint proxies need --cert and --key, the certificate the game trusts"
                 .into(),
-        );
+        ));
     }
+    let plugin_dir = args
+        .plugin_dir
+        .clone()
+        .unwrap_or_else(plugin_file::default_folder);
     let plugins = match &plugins_file {
-        Some(file) => Plugins::load(file, &kinds)?,
+        Some(file) => Plugins::load(file, &kinds, &plugin_dir).map_err(settings)?,
         None => Plugins::default(),
     };
+    let hub = match (&args.hub, certificate) {
+        (Some(hub), Some((cert, key))) => {
+            let upstream = hub::Upstream::new(hub.clone(), cert, key, &args.ca);
+            Some(upstream.map_err(settings)?)
+        }
+        _ => None,
+    };
+
+    // Listening comes before the capture, so that a second Iris does not empty the file of the first.
+    let (hub_listeners, mut left_out) = match &hub {
+        Some(_) => bind_all(&args.hub_listen).await?,
+        None => Default::default(),
+    };
+    let hub_addresses = addresses_of(&hub_listeners);
+    let endpoint = match (&args.endpoint, certificate) {
+        (Some(endpoint), Some((cert, key))) => {
+            let hub_address = hub_addresses.first().or(args.hub_listen.first());
+            let hub_address =
+                *hub_address.ok_or_else(|| settings("--hub-listen names no address".into()))?;
+            let upstream =
+                endpoint::Upstream::new(endpoint.clone(), cert, key, &args.ca, hub_address);
+            Some(upstream.map_err(settings)?)
+        }
+        _ => None,
+    };
+    let endpoint_listeners = match &endpoint {
+        Some(_) => {
+            let (listeners, without) = bind_all(&args.endpoint_listen).await?;
+            left_out.extend(without);
+            listeners
+        }
+        None => Vec::new(),
+    };
+    let endpoint_addresses = addresses_of(&endpoint_listeners);
+    let listener = UdpSocket::bind(args.listen)
+        .await
+        .map_err(|e| StartError::Bind(args.listen, e))?;
+    // The port the system chose when none was asked for: the game is told this address.
+    let listen = listener.local_addr().unwrap_or(args.listen);
+    let listener = Arc::new(listener);
+
     let log = match &args.log {
         Some(path) => Some(
             tokio::fs::OpenOptions::new()
@@ -1024,7 +1243,7 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
                 .append(true)
                 .open(path)
                 .await
-                .map_err(|e| format!("{}: {e}", path.display()))?,
+                .map_err(|e| settings(format!("{}: {e}", path.display())))?,
         ),
         None => None,
     };
@@ -1039,67 +1258,22 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
             }
         }
     };
-    let listener = Arc::new(
-        UdpSocket::bind(args.listen)
-            .await
-            .map_err(|e| format!("bind {}: {e}", args.listen))?,
-    );
     let shared = Arc::new(Shared {
         stats: Stats::default(),
         listener: listener.clone(),
-        listen: args.listen,
+        listen,
+        open: Arc::default(),
         shard: std::sync::Mutex::new(None),
         fallback: args.shard.clone(),
         sessions: Mutex::new(HashMap::new()),
         plugins: std::sync::Mutex::new(plugins),
         log: Mutex::new(log),
+        console,
         full: args.full,
         debug: args.debug,
         pcap,
     });
-    if let (Some(hub), Some(cert), Some(key)) =
-        (args.hub.clone(), args.cert.clone(), args.key.clone())
-    {
-        let shared = shared.clone();
-        let ca = args.ca.clone();
-        for listen in args.hub_listen.clone() {
-            let (shared, hub, cert, key, ca) = (
-                shared.clone(),
-                hub.clone(),
-                cert.clone(),
-                key.clone(),
-                ca.clone(),
-            );
-            tokio::spawn(async move {
-                if let Err(error) = hub::serve(listen, hub, &cert, &key, &ca, shared).await {
-                    eprintln!("iris hub {listen}: {error}");
-                }
-            });
-        }
-    }
-    if let (Some(endpoint), Some(cert), Some(key)) =
-        (args.endpoint.clone(), args.cert.clone(), args.key.clone())
-    {
-        let shared = shared.clone();
-        let hub_listen = args.hub_listen[0];
-        let ca = args.ca.clone();
-        for listen in args.endpoint_listen.clone() {
-            let (shared, endpoint, cert, key, ca) = (
-                shared.clone(),
-                endpoint.clone(),
-                cert.clone(),
-                key.clone(),
-                ca.clone(),
-            );
-            tokio::spawn(async move {
-                if let Err(error) =
-                    endpoint::serve(listen, endpoint, &cert, &key, &ca, hub_listen, shared).await
-                {
-                    eprintln!("iris endpoint {listen}: {error}");
-                }
-            });
-        }
-    }
+
     let shard_note = args
         .shard
         .as_deref()
@@ -1108,7 +1282,7 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
     let hub_note = args
         .hub
         .as_deref()
-        .map(|hub| format!(", hub {} -> {hub}", join_addresses(&args.hub_listen)))
+        .map(|hub| format!(", hub {} -> {hub}", join_addresses(&hub_addresses)))
         .unwrap_or_default();
     let endpoint_note = args
         .endpoint
@@ -1116,31 +1290,45 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
         .map(|endpoint| {
             format!(
                 ", endpoint {} -> {endpoint}",
-                join_addresses(&args.endpoint_listen)
+                join_addresses(&endpoint_addresses)
             )
         })
         .unwrap_or_default();
-    println!(
-        "iris: {}{} ({}{hub_note}{endpoint_note})",
-        args.listen,
-        shard_note,
-        shared.plugins().describe()
-    );
+    let plugins_note = shared.plugins().describe();
+    (shared.console)(&format!(
+        "iris: {}{shard_note} ({plugins_note}{hub_note}{endpoint_note})",
+        listen,
+    ));
+    for address in left_out {
+        shared
+            .note(format!("not listening on {address}: no IPv6 here"))
+            .await;
+    }
 
-    {
-        let stopped = stop_signal().map_err(|e| format!("stop signal handler: {e}"))?;
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            stopped.await;
-            if let Some(pcap) = &shared.pcap {
-                pcap.flush().await;
-            }
-            std::process::exit(0);
-        });
+    let mut tasks = JoinSet::new();
+    if let Some(upstream) = hub {
+        for listener in hub_listeners {
+            let (shared, upstream) = (shared.clone(), upstream.clone());
+            tasks.spawn(async move {
+                if let Err(error) = hub::serve(listener, upstream, shared.clone()).await {
+                    shared.note(error).await;
+                }
+            });
+        }
+    }
+    if let Some(upstream) = endpoint {
+        for listener in endpoint_listeners {
+            let (shared, upstream) = (shared.clone(), upstream.clone());
+            tasks.spawn(async move {
+                if let Err(error) = endpoint::serve(listener, upstream, shared.clone()).await {
+                    shared.note(error).await;
+                }
+            });
+        }
     }
     {
         let shared = shared.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut tick = tokio::time::interval(STATS_EVERY);
             tick.tick().await;
             loop {
@@ -1149,10 +1337,9 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
             }
         });
     }
-
     if let Some(file) = plugins_file {
         let shared = shared.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut seen = std::fs::metadata(file.path())
                 .and_then(|meta| meta.modified())
                 .ok();
@@ -1163,7 +1350,7 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
                     .ok();
                 if modified != seen {
                     seen = modified;
-                    match Plugins::load(&file, &kinds) {
+                    match Plugins::load(&file, &kinds, &plugin_dir) {
                         Ok(plugins) => {
                             shared
                                 .note(format!("plugins reloaded, {}", plugins.describe()))
@@ -1176,16 +1363,29 @@ pub async fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
             }
         });
     }
-
-    let mut buffer = [0u8; DATAGRAM_MAX];
-    loop {
-        let (length, client) = receive(&listener, &mut buffer)
-            .await
-            .map_err(|e| format!("recv: {e}"))?;
-        if let Err(error) = shared.from_client(client, &buffer[..length]).await {
-            shared.note(format!("C>S {error}")).await;
-        }
+    let mut shard = JoinSet::new();
+    {
+        let shared = shared.clone();
+        shard.spawn(async move {
+            let mut buffer = [0u8; DATAGRAM_MAX];
+            loop {
+                let (length, client) = match receive(&listener, &mut buffer).await {
+                    Ok(received) => received,
+                    Err(error) => return format!("recv: {error}"),
+                };
+                if let Err(error) = shared.from_client(client, &buffer[..length]).await {
+                    shared.note(format!("C>S {error}")).await;
+                }
+            }
+        });
     }
+    Ok(Running {
+        shared,
+        _tasks: tasks,
+        shard,
+        hub: hub_addresses,
+        endpoint: endpoint_addresses,
+    })
 }
 
 #[cfg(test)]
@@ -1215,16 +1415,19 @@ mod tests {
     #[tokio::test]
     async fn an_answer_goes_out_with_the_next_packet_of_whole_messages_to_that_side() {
         let kinds = [PluginKind::new("answer", |_: serde_json::Value| Ok(Answer))];
-        let plugins = Plugins::parse(r#"{"plugins":[{"name":"answer"}]}"#, &kinds).unwrap();
+        let plugins =
+            Plugins::parse(r#"{"plugins":[{"name":"answer"}]}"#, &kinds, "".as_ref()).unwrap();
         let shared = Shared {
             stats: Stats::default(),
             listener: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
             listen: "127.0.0.1:40091".parse().unwrap(),
             shard: Default::default(),
             fallback: None,
+            open: Arc::default(),
             sessions: Default::default(),
             plugins: std::sync::Mutex::new(plugins),
             log: Default::default(),
+            console: Box::new(|_| {}),
             full: false,
             debug: false,
             pcap: None,
@@ -1284,6 +1487,97 @@ mod tests {
         (0..KEYS_PER_SIDE)
             .map(|_| KeyPair::generate().public)
             .collect()
+    }
+
+    /// Starts Iris with the test certificate, towards nothing, on free ports but for `options`.
+    async fn started(options: &[&str]) -> Result<Running, StartError> {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let mut argv: Vec<OsString> = [
+            "iris",
+            "--no-pcap",
+            "--hub=localhost:1",
+            "--endpoint=localhost:1",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        argv.push(format!("--cert={fixtures}/server.crt").into());
+        argv.push(format!("--key={fixtures}/server.key").into());
+        for option in ["--listen", "--hub-listen", "--endpoint-listen"] {
+            if !options.iter().any(|given| given.starts_with(option)) {
+                argv.push(format!("{option}=127.0.0.1:0").into());
+            }
+        }
+        argv.extend(options.iter().map(OsString::from));
+        let program = Program {
+            console: Box::new(|_| {}),
+            ..Program::new(Vec::new())
+        };
+        start(program, argv).await
+    }
+
+    async fn count_becomes(running: &Running, count: usize) {
+        let counted = async {
+            while running.connections() != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), counted)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn it_listens_once_started_and_no_more_once_stopped() {
+        let running = started(&[]).await.unwrap();
+        let addresses = [running.hub_addresses(), running.endpoint_addresses()].concat();
+        assert_eq!(addresses.len(), 2);
+        for address in &addresses {
+            tokio::net::TcpStream::connect(address).await.unwrap();
+        }
+        // Each was closed at once.
+        let open = tokio::net::TcpStream::connect(addresses[0]).await.unwrap();
+        count_becomes(&running, 1).await;
+        drop(open);
+        count_becomes(&running, 0).await;
+        assert_ne!(running.shared.listen.port(), 0);
+        running.stop().await;
+        // The tasks end as soon as the runtime gets to them.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for address in &addresses {
+                while tokio::net::TcpStream::connect(address).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_taken_address_is_named() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (option, address) in [
+            ("--hub-listen", taken.local_addr().unwrap()),
+            ("--endpoint-listen", taken.local_addr().unwrap()),
+            ("--listen", taken_udp.local_addr().unwrap()),
+        ] {
+            match started(&[&format!("{option}={address}")]).await {
+                Err(StartError::Bind(named, error)) => {
+                    assert_eq!(named, address);
+                    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+                }
+                other => panic!("{option}: {:?}", other.err()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_settings_are_told_apart() {
+        let usage = started(&["--nonsense"]).await.err();
+        assert!(matches!(usage, Some(StartError::Usage(_))));
+        let settings = started(&["--ca=/does/not/exist"]).await.err();
+        assert!(matches!(settings, Some(StartError::Settings(_))));
     }
 
     #[tokio::test]

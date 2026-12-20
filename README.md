@@ -36,6 +36,8 @@ Run `iris --help` for every option; each also has an `IRIS_*` environment variab
 trust `certs/client.crt` and connect to Iris's addresses instead of the real ones: how depends on your setup and is
 yours to do. Never share `certs/` or a capture.
 
+Iris does not start when an address it should listen on is taken. An IPv6 one is left out when the machine has no IPv6.
+
 Iris runs on Linux and on Windows. On Windows the same commands work in Git Bash (which has the `openssl` that
 `make-certs.sh` needs), and the program is `target/release/iris.exe`. To build it on Linux, with Podman and nothing else
 installed:
@@ -66,12 +68,20 @@ Iris is started in.
 
 ## Plugins
 
-A plugin is a Rust type that implements `Plugin` (`src/plugin.rs`). It is shown each shard message, in both directions, and
+A plugin is a Rust type that implements `Plugin` (`plugin-api/src/lib.rs`). It is shown each shard message, in both directions, and
 says what to do through `Actions`: drop it, replace its payload, insert messages before or after it, answer the side it
 came from, or write a line to the log. It can also ask for the responses to chosen gRPC calls of the endpoint channel
-(`wants_call`) and replace their messages (`on_response`). [`src/plugins/limiter.rs`](src/plugins/limiter.rs) is a complete example.
+(`wants_call`) and replace their messages (`on_response`).
 
-Plugins are compiled in. `[[plugins]]` in the configuration file chooses the ones to use, in order, with their settings, or a
+Each plugin is a file of its own in the `plugins` folder beside the program (`--plugin-dir` names another): `announce` is
+`libannounce.so` on Linux and `announce.dll` on Windows. Its code runs as part of Iris and can do all that Iris can, so only
+use files you trust. One small plugin comes with Iris itself: [`limiter`](src/plugins/limiter.rs).
+
+To write one, make a library crate with `crate-type = ["cdylib"]` that depends on `iris-plugin` (the `plugin-api` folder here).
+[`examples/announce.rs`](examples/announce.rs) is a whole one. Iris and the plugin can be built at different times and by
+different compilers; Iris refuses a plugin made for another version of the interface.
+
+`[[plugins]]` in the configuration file chooses the ones to use, in order, with their settings, or a
 JSON file of their own (see [`plugins.example.json`](plugins.example.json)), which is used instead when both are given:
 
 ```sh
@@ -80,10 +90,19 @@ target/release/iris --plugins plugins.example.json ...
 
 Iris reads the file again when it changes, so plugin settings and `enabled` apply while it runs; the plugins then start
 afresh. The other settings of the configuration file need a restart.
-New plugin code needs a rebuild and a restart.
+A new version of a plugin's file needs a restart.
 
-To keep plugins out of this repository, make a crate that depends on this one and offers them to `iris::run`; it takes the
-same options as `iris`. The documentation at the top of `src/lib.rs` has a whole `main.rs`.
+A program can also have Iris and plugins compiled in, with `iris::run`; the documentation at the top of `src/lib.rs` has a whole
+`main.rs`. One that does more than run the proxy uses `iris::start`, which returns once Iris listens and gives a handle to stop it.
+
+A program that starts Iris as a separate process passes `--supervised` as the first option. Iris then writes one JSON object
+a line to its standard output, and its log to the standard error:
+
+- `{"event":"ready","hub":["127.0.0.1:8000"],"endpoint":["127.0.0.1:8443"]}` once it listens;
+- `{"event":"connections","count":2}` when the number of hub and endpoint connections of the game changes;
+- `{"event":"error","kind":"in_use","message":"…"}` when it does not start (`in_use`, `bind` or `settings`).
+
+It stops when its standard input ends.
 
 Good to know:
 

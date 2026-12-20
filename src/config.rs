@@ -19,23 +19,24 @@ use clap::{parser::ValueSource, ArgMatches, Command};
 use serde::de::DeserializeOwned;
 use toml::Value;
 
+use crate::StartError;
+
 /// The option that names the file, which the file itself cannot hold.
 const CONFIG_OPTION: &str = "config";
 /// The key of the plugins, when it holds them and not the name of their file.
 const PLUGINS_KEY: &str = "plugins";
 const CLAP_ERROR_PREFIX: &str = "error: ";
 
-/// Parses `argv` (the program's name first) with the options of the configuration file it names, if any, added. Bad options
-/// in `argv` itself end the program with clap's message, as do `--help` and `--version`.
-pub fn matches(command: &Command, mut argv: Vec<OsString>) -> Result<ArgMatches, String> {
+/// Parses `argv` (the program's name first) with the options of the configuration file it names, if any, added.
+pub fn matches(command: &Command, mut argv: Vec<OsString>) -> Result<ArgMatches, StartError> {
     let given = command
         .clone()
         .try_get_matches_from(&argv)
-        .unwrap_or_else(|error| error.exit());
+        .map_err(StartError::Usage)?;
     let Some(path) = given.get_one::<PathBuf>(CONFIG_OPTION) else {
         return Ok(given);
     };
-    let in_file = |error: String| format!("{}: {error}", path.display());
+    let in_file = |error: String| StartError::Settings(format!("{}: {error}", path.display()));
     let text = std::fs::read_to_string(path).map_err(|e| in_file(e.to_string()))?;
     let table: toml::Table = parse(&text).map_err(in_file)?;
     for (key, value) in &table {
@@ -121,7 +122,9 @@ mod tests {
         argv.extend(options.iter().map(OsString::from));
         let result = matches(&Args::command(), argv);
         std::fs::remove_file(&path).unwrap();
-        result.map(|matches| Args::from_arg_matches(&matches).unwrap())
+        result
+            .map(|matches| Args::from_arg_matches(&matches).unwrap())
+            .map_err(|error| error.to_string())
     }
 
     #[test]
@@ -175,6 +178,7 @@ mod tests {
             ("listen = \"nowhere\"", "--listen"),
             ("full = 3", "--full"),
             ("[hub]\na = 1", "hub: expected a string"),
+            ("[other]\na = 1", "no setting \"other\""),
             ("full = true\nhub = ", "line 2: "),
         ] {
             let error = args("mistakes", text, &[]).err().unwrap();

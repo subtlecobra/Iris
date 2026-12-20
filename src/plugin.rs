@@ -1,7 +1,8 @@
 //! The plugins: Rust code that sees each message of the shard channel's reliable layer, and the responses to the gRPC calls it
 //! asks for, and may change them.
 //!
-//! A plugin implements [`Plugin`] and is offered to [`crate::run`] as a [`PluginKind`]. The plugins file (`--plugins`)
+//! A plugin implements [`Plugin`] (from the `iris-plugin` crate). It is in a file of its own in the plugins folder
+//! (`plugin_file.rs`), or it is compiled in and offered to [`crate::run`] as a [`PluginKind`]. The plugins file (`--plugins`)
 //! names the ones to use, in order, with their settings:
 //!
 //! ```json
@@ -19,141 +20,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use iris_plugin::{Actions, CallResponse, Direction, Message, Plugin, ResponseActions};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 
-use crate::{config, wire::frame_message};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    /// From the game client to the shard.
-    ToServer,
-    /// From the shard to the game client.
-    ToClient,
-}
-
-impl Direction {
-    pub fn label(self) -> &'static str {
-        match self {
-            Direction::ToServer => "C>S",
-            Direction::ToClient => "S>C",
-        }
-    }
-}
-
-/// One message on its way through the proxy.
-#[derive(Clone, Copy, Debug)]
-pub struct Message<'a> {
-    /// The game client whose session this is.
-    pub client: SocketAddr,
-    pub direction: Direction,
-    pub id: u32,
-    /// The payload, as the plugins before this one left it.
-    pub payload: &'a [u8],
-}
-
-/// What a plugin wants done about the message it was shown. Nothing asked for, the message passes as it is.
-#[derive(Debug, Default)]
-pub struct Actions {
-    dropped: bool,
-    payload: Option<Vec<u8>>,
-    before: Vec<(u32, Vec<u8>)>,
-    after: Vec<(u32, Vec<u8>)>,
-    replies: Vec<(u32, Vec<u8>)>,
-    notes: Vec<String>,
-}
-
-impl Actions {
-    /// The message is not forwarded, and the plugins after this one do not see it.
-    pub fn drop_message(&mut self) {
-        self.dropped = true;
-    }
-
-    /// The message goes on with this payload.
-    pub fn replace(&mut self, payload: Vec<u8>) {
-        self.payload = Some(payload);
-    }
-
-    /// A new message goes before this one, in the same packet. Other plugins do not see it.
-    pub fn insert_before(&mut self, id: u32, payload: Vec<u8>) {
-        self.before.push((id, payload));
-    }
-
-    /// A new message goes after this one, in the same packet. Other plugins do not see it.
-    pub fn insert_after(&mut self, id: u32, payload: Vec<u8>) {
-        self.after.push((id, payload));
-    }
-
-    /// A new message goes back to the side this one came from. It waits for the next data packet to that side, since a
-    /// packet of its own would break the sequence numbers. Other plugins do not see it.
-    pub fn reply(&mut self, id: u32, payload: Vec<u8>) {
-        self.replies.push((id, payload));
-    }
-
-    /// A line for the console and the log.
-    pub fn note(&mut self, line: impl Into<String>) {
-        self.notes.push(line.into());
-    }
-}
-
-/// One message of the response to a gRPC call the game made to the endpoint.
-#[derive(Clone, Copy, Debug)]
-pub struct CallResponse<'a> {
-    /// The game's connection.
-    pub client: SocketAddr,
-    /// The call: `/package.Service/Method`.
-    pub path: &'a str,
-    /// The protobuf message, decompressed, as the plugins before this one left it.
-    pub message: &'a [u8],
-}
-
-/// What a plugin wants done about the response message it was shown. Nothing asked for, it passes as it is.
-#[derive(Debug, Default)]
-pub struct ResponseActions {
-    message: Option<Vec<u8>>,
-    notes: Vec<String>,
-}
-
-impl ResponseActions {
-    /// The response goes on with this message.
-    pub fn replace(&mut self, message: Vec<u8>) {
-        self.message = Some(message);
-    }
-
-    /// A line for the console and the log.
-    pub fn note(&mut self, line: impl Into<String>) {
-        self.notes.push(line.into());
-    }
-
-    /// The message given to `replace`, for a plugin's own tests.
-    pub fn replaced(&self) -> Option<&[u8]> {
-        self.message.as_deref()
-    }
-}
-
-/// A plugin. Its calls come one at a time, for all sessions, and hold the traffic up until they return: they must be quick.
-/// One that panics is turned off until the plugins file is read again, and the message passes as if it had not been there.
-pub trait Plugin: Send {
-    /// Whether `on_message` is called for messages with this id going this way.
-    fn wants(&self, _direction: Direction, _id: u32) -> bool {
-        true
-    }
-
-    /// One message. Those split over several packets are not shown, and a resent packet's messages are shown again.
-    fn on_message(&mut self, _message: &Message, _actions: &mut Actions) {}
-
-    /// Whether `on_response` is called for the responses to calls of this path (`/package.Service/Method`).
-    fn wants_call(&self, _path: &str) -> bool {
-        false
-    }
-
-    /// One message of a response. A call that streams its response has several, each shown as it comes.
-    fn on_response(&mut self, _response: &CallResponse, _actions: &mut ResponseActions) {}
-
-    /// The session of `client` ended: a place to forget what was kept for it.
-    fn on_session_end(&mut self, _client: SocketAddr) {}
-}
+use crate::{config, plugin_file, wire::frame_message};
 
 type Build = Box<dyn Fn(Value) -> Result<Box<dyn Plugin>, String> + Send + Sync>;
 
@@ -230,7 +101,7 @@ fn no_config() -> Value {
 }
 
 struct Loaded {
-    name: &'static str,
+    name: String,
     plugin: Box<dyn Plugin>,
     /// It panicked, so it is not called any more.
     failed: bool,
@@ -270,43 +141,50 @@ pub(crate) struct Outcome {
 }
 
 impl Plugins {
-    pub fn load(file: &PluginsFile, kinds: &[PluginKind]) -> Result<Self, String> {
+    /// `folder` has the plugins that are files of their own.
+    pub fn load(file: &PluginsFile, kinds: &[PluginKind], folder: &Path) -> Result<Self, String> {
         std::fs::read_to_string(file.path())
             .map_err(|e| e.to_string())
             .and_then(|text| match file {
-                PluginsFile::Own(_) => Self::parse(&text, kinds),
+                PluginsFile::Own(_) => Self::parse(&text, kinds, folder),
                 PluginsFile::Config(_) => {
                     let settings: ConfigSettings = config::parse(&text)?;
-                    Self::build(settings.plugins, kinds)
+                    Self::build(settings.plugins, kinds, folder)
                 }
             })
             .map_err(|e| format!("{}: {e}", file.path().display()))
     }
 
-    pub fn parse(text: &str, kinds: &[PluginKind]) -> Result<Self, String> {
+    pub fn parse(text: &str, kinds: &[PluginKind], folder: &Path) -> Result<Self, String> {
         let settings: Settings = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        Self::build(settings.plugins, kinds)
+        Self::build(settings.plugins, kinds, folder)
     }
 
-    fn build(entries: Vec<Entry>, kinds: &[PluginKind]) -> Result<Self, String> {
+    fn build(entries: Vec<Entry>, kinds: &[PluginKind], folder: &Path) -> Result<Self, String> {
         let mut loaded = Vec::new();
         for entry in entries {
-            let Some(kind) = kinds.iter().find(|kind| kind.name == entry.name) else {
-                let known: Vec<_> = kinds.iter().map(|kind| kind.name).collect();
+            let kind = kinds.iter().find(|kind| kind.name == entry.name);
+            let file = plugin_file::path_of(folder, &entry.name).filter(|path| path.is_file());
+            if kind.is_none() && file.is_none() {
                 return Err(format!(
-                    "no plugin is named {:?}, only: {}",
+                    "there is no plugin {:?}, neither in Iris nor in {}",
                     entry.name,
-                    known.join(", ")
+                    folder.display()
                 ));
-            };
+            }
             if !entry.enabled {
                 continue;
             }
-            let plugin = catch_unwind(AssertUnwindSafe(|| (kind.build)(entry.config)))
+            let make = || match (kind, file) {
+                (Some(kind), _) => (kind.build)(entry.config),
+                (None, Some(file)) => plugin_file::load(&file, &entry.config),
+                (None, None) => unreachable!("looked for above"),
+            };
+            let plugin = catch_unwind(AssertUnwindSafe(make))
                 .unwrap_or_else(|_| Err("panicked while it was made".into()))
-                .map_err(|e| format!("plugin {}: {e}", kind.name))?;
+                .map_err(|e| format!("plugin {}: {e}", entry.name))?;
             loaded.push(Loaded {
-                name: kind.name,
+                name: entry.name,
                 plugin,
                 failed: false,
             });
@@ -319,7 +197,7 @@ impl Plugins {
         if self.loaded.is_empty() {
             return "no plugins".into();
         }
-        let names: Vec<_> = self.loaded.iter().map(|loaded| loaded.name).collect();
+        let names: Vec<_> = self.loaded.iter().map(|loaded| &*loaded.name).collect();
         format!("plugins: {}", names.join(", "))
     }
 
@@ -459,6 +337,7 @@ mod tests {
     const ID: u32 = 27;
     const OTHER_ID: u32 = 5;
     const NEW_ID: u32 = 9;
+    const NO_FOLDER: &str = "/does/not/exist";
 
     #[derive(Deserialize)]
     struct NoConfig {}
@@ -486,7 +365,12 @@ mod tests {
             .iter()
             .map(|kind| format!(r#"{{"name":"{}"}}"#, kind.name))
             .collect();
-        Plugins::parse(&format!(r#"{{"plugins":[{}]}}"#, entries.join(",")), kinds).unwrap()
+        Plugins::parse(
+            &format!(r#"{{"plugins":[{}]}}"#, entries.join(",")),
+            kinds,
+            NO_FOLDER.as_ref(),
+        )
+        .unwrap()
     }
 
     fn apply(plugins: &mut Plugins) -> Outcome {
@@ -580,7 +464,9 @@ mod tests {
     #[test]
     fn the_plugins_file_is_checked() {
         let kinds = [kind("a", |_, _| {})];
-        let parse = |text| Plugins::parse(text, &kinds).map(|plugins| plugins.describe());
+        let parse = |text| {
+            Plugins::parse(text, &kinds, NO_FOLDER.as_ref()).map(|plugins| plugins.describe())
+        };
         assert_eq!(
             parse(r#"{"plugins":[{"name":"a","enabled":false}]}"#).unwrap(),
             "no plugins"
@@ -597,7 +483,8 @@ mod tests {
     #[test]
     fn the_example_files_load() {
         let example = |name| Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
-        let load = |file| Plugins::load(&file, &crate::plugins::bundled()).unwrap();
+        let load =
+            |file| Plugins::load(&file, &crate::plugins::bundled(), NO_FOLDER.as_ref()).unwrap();
         let own = load(PluginsFile::Own(example("plugins.example.json")));
         assert_eq!(own.describe(), "plugins: limiter");
         // There it is turned off.
@@ -611,7 +498,8 @@ mod tests {
         let file = PluginsFile::Config(path.clone());
         let load = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            Plugins::load(&file, &crate::plugins::bundled()).map(|plugins| plugins.describe())
+            Plugins::load(&file, &crate::plugins::bundled(), NO_FOLDER.as_ref())
+                .map(|plugins| plugins.describe())
         };
         let with = load(
             "debug = true\n[[plugins]]\nname = \"limiter\"\nconfig = { id = 45, limit = 3, direction = \"to_client\" }",
@@ -622,5 +510,47 @@ mod tests {
         assert_eq!(with.unwrap(), "plugins: limiter");
         assert_eq!(without.unwrap(), "no plugins");
         assert!(wrong.unwrap_err().contains("plugin limiter: config:"));
+    }
+
+    /// Cargo's folder of examples, somewhere above this test: how far depends on the version of Cargo.
+    fn examples() -> std::path::PathBuf {
+        let test = std::env::current_exe().unwrap();
+        let is_there = |folder: &std::path::PathBuf| {
+            plugin_file::path_of(folder, "announce").is_some_and(|file| file.is_file())
+        };
+        test.ancestors()
+            .map(|folder| folder.join("examples"))
+            .find(is_there)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_plugin_in_a_file_works_as_one_compiled_in() {
+        let text =
+            r#"{"plugins":[{"name":"announce","config":{"id":27,"after":9,"call":"/Get"}}]}"#;
+        let mut plugins = Plugins::parse(text, &[], &examples()).unwrap();
+        let outcome = apply(&mut plugins);
+        let expected = [
+            frame_message(OTHER_ID, &[1, 2]),
+            frame_message(ID, &[0xaa, 0xbb]),
+            frame_message(NEW_ID, b"done"),
+        ];
+        assert_eq!(outcome.area.unwrap(), expected.concat());
+        assert_eq!(
+            outcome.notes[0],
+            "announce: S>C message 27: 2 bytes from 127.0.0.1:1"
+        );
+
+        let client = "[2001:db8::1]:2".parse().unwrap();
+        assert!(plugins.wants_call("/a.B/Get") && !plugins.wants_call("/a.B/Set"));
+        let (changed, notes) = plugins.response(client, "/a.B/Get", b"all ");
+        assert_eq!(changed.unwrap(), b"all done");
+        assert_eq!(notes[0], "announce: /a.B/Get: 4 bytes");
+        assert!(plugins.session_ended(client).is_empty());
+
+        // It panics on an empty message, and is off from then on.
+        let mut empty = || plugins.apply(client, Direction::ToServer, &[(ID, &[])]);
+        assert!(empty().notes[0].starts_with("announce: panicked"));
+        assert!(empty().notes.is_empty());
     }
 }

@@ -346,22 +346,42 @@ pub(crate) fn fingerprint(der: &[u8]) -> String {
         .collect()
 }
 
-/// Listens on `listen` and relays each connection to `hub`, rewriting the shard address the join names.
-pub async fn serve(
-    listen: SocketAddr,
+/// The hub to relay to, and the TLS towards both sides.
+#[derive(Clone)]
+pub struct Upstream {
     hub: String,
-    cert: &Path,
-    key: &Path,
-    ca: &[PathBuf],
+    name: ServerName<'static>,
+    acceptor: TlsAcceptor,
+    connector: TlsConnector,
+}
+
+impl Upstream {
+    pub fn new(hub: String, cert: &Path, key: &Path, ca: &[PathBuf]) -> Result<Self, String> {
+        Ok(Self {
+            name: ServerName::try_from(host_of(&hub))
+                .map_err(|e| format!("hub host {}: {e}", host_of(&hub)))?,
+            acceptor: TlsAcceptor::from(server_config(cert, key, &[])?),
+            connector: TlsConnector::from(client_config(ca, &[])?),
+            hub,
+        })
+    }
+}
+
+/// Relays each connection to `listener` to the hub, rewriting the shard address the join names.
+pub async fn serve(
+    listener: TcpListener,
+    upstream: Upstream,
     shared: Arc<Shared>,
 ) -> Result<(), String> {
-    let acceptor = TlsAcceptor::from(server_config(cert, key, &[])?);
-    let connector = TlsConnector::from(client_config(ca, &[])?);
-    let name = ServerName::try_from(host_of(&hub))
-        .map_err(|e| format!("hub host {}: {e}", host_of(&hub)))?;
-    let listener = TcpListener::bind(listen)
-        .await
-        .map_err(|e| format!("hub bind {listen}: {e}"))?;
+    let Upstream {
+        hub,
+        name,
+        acceptor,
+        connector,
+    } = upstream;
+    let listen = listener
+        .local_addr()
+        .map_err(|e| format!("hub address: {e}"))?;
     shared.note(format!("hub proxy: {listen} -> {hub}")).await;
     loop {
         let (socket, peer) = listener
@@ -376,6 +396,7 @@ pub async fn serve(
             shared.clone(),
         );
         tokio::spawn(async move {
+            let _open = shared.open.clone();
             shared.debug(|| format!("hub {peer}: accepted")).await;
             shared.debug_first_bytes("hub", peer, &socket).await;
             let tls = match acceptor.accept(socket).await {

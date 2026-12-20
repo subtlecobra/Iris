@@ -50,11 +50,13 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The endpoint the game's gRPC is relayed to, and the hub address to name in the rewritten assignment.
 #[derive(Clone)]
-struct Upstream {
+pub struct Upstream {
     /// The real endpoint's `host:port`.
     address: String,
     /// The TLS name for the endpoint.
     name: ServerName<'static>,
+    /// The TLS towards the game.
+    acceptor: TlsAcceptor,
     /// The TLS towards the endpoint (verified against the OS root store).
     connector: TlsConnector,
     /// The hub host the rewritten assignment names.
@@ -68,43 +70,51 @@ struct Upstream {
 /// Sends requests on an open HTTP/2 connection to the endpoint.
 type Sender = client_http2::SendRequest<ProxyBody>;
 
-/// Listens on `listen` and relays each gRPC connection to `endpoint`, rewriting the hub address the assignment names.
+impl Upstream {
+    /// `hub_listen` is the address the rewritten assignment names.
+    pub fn new(
+        endpoint: String,
+        cert: &Path,
+        key: &Path,
+        ca: &[PathBuf],
+        hub_listen: SocketAddr,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            name: ServerName::try_from(hub::host_of(&endpoint))
+                .map_err(|e| format!("endpoint host {}: {e}", hub::host_of(&endpoint)))?,
+            acceptor: TlsAcceptor::from(hub::server_config(cert, key, &[ALPN_H2])?),
+            connector: TlsConnector::from(hub::client_config(ca, &[ALPN_H2])?),
+            hub_host: hub_listen.ip().to_string(),
+            hub_port: hub_listen.port(),
+            sender: Arc::default(),
+            address: endpoint,
+        })
+    }
+}
+
+/// Relays each gRPC connection to `listener` to the endpoint, rewriting the hub address the assignment names.
 pub async fn serve(
-    listen: SocketAddr,
-    endpoint: String,
-    cert: &Path,
-    key: &Path,
-    ca: &[PathBuf],
-    hub_listen: SocketAddr,
+    listener: TcpListener,
+    upstream: Upstream,
     shared: Arc<Shared>,
 ) -> Result<(), String> {
-    let acceptor = TlsAcceptor::from(hub::server_config(cert, key, &[ALPN_H2])?);
-    let name = ServerName::try_from(hub::host_of(&endpoint))
-        .map_err(|e| format!("endpoint host {}: {e}", hub::host_of(&endpoint)))?;
-    let upstream = Upstream {
-        address: endpoint.clone(),
-        name,
-        connector: TlsConnector::from(hub::client_config(ca, &[ALPN_H2])?),
-        hub_host: hub_listen.ip().to_string(),
-        hub_port: hub_listen.port(),
-        sender: Arc::default(),
-    };
-    let listener = TcpListener::bind(listen)
-        .await
-        .map_err(|e| format!("endpoint bind {listen}: {e}"))?;
+    let listen = listener
+        .local_addr()
+        .map_err(|e| format!("endpoint address: {e}"))?;
     shared
-        .note(format!("endpoint proxy: {listen} -> {endpoint}"))
+        .note(format!("endpoint proxy: {listen} -> {}", upstream.address))
         .await;
     loop {
         let (socket, peer) = listener
             .accept()
             .await
             .map_err(|e| format!("endpoint accept: {e}"))?;
-        let (acceptor, upstream, shared) = (acceptor.clone(), upstream.clone(), shared.clone());
+        let (upstream, shared) = (upstream.clone(), shared.clone());
         tokio::spawn(async move {
+            let _open = shared.open.clone();
             shared.debug(|| format!("endpoint {peer}: accepted")).await;
             shared.debug_first_bytes("endpoint", peer, &socket).await;
-            let tls = match acceptor.accept(socket).await {
+            let tls = match upstream.acceptor.accept(socket).await {
                 Ok(tls) => {
                     shared
                         .debug(|| {
@@ -720,37 +730,22 @@ mod tests {
                 listen: "127.0.0.1:40091".parse().unwrap(),
                 shard: Default::default(),
                 fallback: None,
+                open: Arc::default(),
                 sessions: Default::default(),
                 plugins: std::sync::Mutex::new(plugins),
                 log: Default::default(),
+                console: Box::new(|_| {}),
                 full: false,
                 debug: false,
                 pcap: Some(pcap.clone()),
             });
-            // A port that was free a moment ago.
-            let listen = std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|free| free.local_addr())
-                .unwrap();
-            let ca = cert.clone();
-            tokio::spawn(async move {
-                serve(
-                    listen,
-                    address,
-                    &cert,
-                    &key,
-                    &[cert.clone()],
-                    listen,
-                    shared,
-                )
-                .await
-            });
-            let socket = loop {
-                match tokio::net::TcpStream::connect(listen).await {
-                    Ok(socket) => break socket,
-                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
-                }
-            };
-            let tls = TlsConnector::from(hub::client_config(&[ca], &[ALPN_H2]).unwrap())
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen = listener.local_addr().unwrap();
+            let ca = [cert.clone()];
+            let upstream = Upstream::new(address, &cert, &key, &ca, listen).unwrap();
+            tokio::spawn(serve(listener, upstream, shared));
+            let socket = tokio::net::TcpStream::connect(listen).await.unwrap();
+            let tls = TlsConnector::from(hub::client_config(&ca, &[ALPN_H2]).unwrap())
                 .connect(ServerName::try_from("localhost").unwrap(), socket)
                 .await
                 .unwrap();
@@ -812,7 +807,8 @@ mod tests {
         let kinds = [PluginKind::new("change", |_: serde_json::Value| {
             Ok(ChangeEarly)
         })];
-        let plugins = Plugins::parse(r#"{"plugins":[{"name":"change"}]}"#, &kinds).unwrap();
+        let plugins =
+            Plugins::parse(r#"{"plugins":[{"name":"change"}]}"#, &kinds, "".as_ref()).unwrap();
         let relay = Relay::start_with("plugin", false, plugins).await;
         let request = Request::post("https://localhost/service/Call")
             .body(Full::new(Bytes::from(grpc(Vec::new()))))
