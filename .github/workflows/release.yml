@@ -1,0 +1,102 @@
+name: Release
+
+# A push to main whose version (Cargo.toml) is final and has no tag yet is tested, built for Linux and Windows, tagged
+# v<version> and published. A release candidate (X.Y.Z-rc.N) or a version that is out already builds nothing here.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          release=false
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            found="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq "[.[] | select(.ref == \"refs/tags/v$version\")] | length")"
+            if [ "$found" = 0 ]; then release=true; fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "$version: release=$release"
+
+  build:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04        # an old glibc, so that it runs on older systems too
+            system: linux-x86_64
+            file: iris
+          - os: windows-latest
+            system: windows-x86_64
+            file: iris.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Pack
+        env:
+          NAME: iris-${{ needs.version.outputs.version }}-${{ matrix.system }}
+        run: |
+          mkdir -p "dist/$NAME"
+          cp "target/release/${{ matrix.file }}" README.md LEGAL.md "dist/$NAME/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$NAME.zip" "$NAME" > /dev/null; else zip -qr "$NAME.zip" "$NAME"; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.system }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        working-directory: files
+        run: |
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v$VERSION" --notes "Read LEGAL.md before you use it. Plugins made for iris-plugin 0.1 work with this version." *.zip SHA256SUMS.txt
