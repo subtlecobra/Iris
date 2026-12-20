@@ -51,7 +51,7 @@ jobs:
             system: windows-x86_64
             file: iris.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 10     # takes under 4; a hang must not use up paid minutes
     defaults:
       run:
         shell: bash

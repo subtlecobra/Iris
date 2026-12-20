@@ -23,6 +23,7 @@ jobs:
             name: iris-windows-x86_64
             program: target/release/iris.exe
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10     # takes under 4
     defaults:
       run:
         shell: bash
