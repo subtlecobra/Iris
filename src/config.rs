@@ -11,7 +11,7 @@
 //! ```
 //!
 //! What the file says is added to the command line as options, so `clap` checks it and a new option needs nothing here.
-//! An option given on the command line or in the environment is used instead of the file's.
+//! An option given on the command line is used instead of the file's.
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -48,10 +48,7 @@ pub fn matches(command: &Command, mut argv: Vec<OsString>) -> Result<ArgMatches,
             .find(|arg| arg.get_long() == Some(key) && key != CONFIG_OPTION)
             .ok_or_else(|| in_file(format!("there is no setting {key:?}")))?;
         let source = given.value_source(option.get_id().as_str());
-        if matches!(
-            source,
-            Some(ValueSource::CommandLine | ValueSource::EnvVariable)
-        ) {
+        if source == Some(ValueSource::CommandLine) {
             continue;
         }
         let is_flag = !option.get_action().takes_values();

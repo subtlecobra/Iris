@@ -123,69 +123,59 @@ const STATS_EVERY: Duration = Duration::from_secs(30);
     about = "Relays a game client to a hub and a shard and shows the messages to plugins that can change them"
 )]
 struct Args {
-    /// A configuration file (TOML): any of these options by its long name, and `[[plugins]]`. Options given here or in the
-    /// environment come before it.
-    #[arg(long, env = "IRIS_CONFIG")]
+    /// A configuration file (TOML): any of these options by its long name, and `[[plugins]]`. Options given
+    /// here come before it.
+    #[arg(long)]
     config: Option<PathBuf>,
     /// The address to listen on for the client's shard channel.
-    #[arg(long, default_value = "127.0.0.1:40091", env = "IRIS_LISTEN")]
+    #[arg(long, default_value = "127.0.0.1:40091")]
     listen: SocketAddr,
     /// The shard's UDP address (`host:port`), for when no join has come through the hub yet.
-    #[arg(long, env = "IRIS_SHARD")]
+    #[arg(long)]
     shard: Option<String>,
     /// The hub to relay the game's hub connection to (`host:port`).
-    #[arg(long, env = "IRIS_HUB")]
+    #[arg(long)]
     hub: Option<String>,
     /// An address to listen on for the game's hub connection; repeat it to listen on several (IPv4 and IPv6). The first
     /// is the one the endpoint's assignment names to the game.
-    #[arg(
-        long,
-        default_value = "127.0.0.1:8000",
-        env = "IRIS_HUB_LISTEN",
-        value_delimiter = ','
-    )]
+    #[arg(long, default_value = "127.0.0.1:8000", value_delimiter = ',')]
     hub_listen: Vec<SocketAddr>,
     /// The endpoint (gRPC) to relay the game's endpoint connection to (`host:port`).
-    #[arg(long, env = "IRIS_ENDPOINT")]
+    #[arg(long)]
     endpoint: Option<String>,
     /// An address to listen on for the game's endpoint (gRPC) connection; repeat it to listen on several.
-    #[arg(
-        long,
-        default_value = "127.0.0.1:8443",
-        env = "IRIS_ENDPOINT_LISTEN",
-        value_delimiter = ','
-    )]
+    #[arg(long, default_value = "127.0.0.1:8443", value_delimiter = ',')]
     endpoint_listen: Vec<SocketAddr>,
     /// The certificate (and its chain) the hub connection towards the game uses.
-    #[arg(long, env = "IRIS_CERT")]
+    #[arg(long)]
     cert: Option<PathBuf>,
     /// The private key for `--cert`.
-    #[arg(long, env = "IRIS_KEY")]
+    #[arg(long)]
     key: Option<PathBuf>,
     /// A certificate the proxy trusts when it connects out — the hub's self-signed certificate and any CA — repeatable.
-    #[arg(long, env = "IRIS_CA")]
+    #[arg(long)]
     ca: Vec<PathBuf>,
     /// The plugins file (JSON): which plugins to use and their settings, reloaded when it changes. Used instead of the
     /// configuration file's `[[plugins]]`.
-    #[arg(long, env = "IRIS_PLUGINS")]
+    #[arg(long)]
     plugins: Option<PathBuf>,
     /// The folder with the plugins that are files of their own (`lib<name>.so`, on Windows `<name>.dll`). Their code runs as part
     /// of Iris. `plugins` beside the program when absent.
-    #[arg(long, env = "IRIS_PLUGIN_DIR")]
+    #[arg(long)]
     plugin_dir: Option<PathBuf>,
     /// Write every message seen to this file, one line each.
-    #[arg(long, env = "IRIS_LOG")]
+    #[arg(long)]
     log: Option<PathBuf>,
     /// Write the whole payload of each message to the log instead of its first bytes.
     #[arg(long)]
     full: bool,
     /// Verbose per-connection and per-packet debug lines, both directions.
-    #[arg(long, env = "IRIS_DEBUG")]
+    #[arg(long)]
     debug: bool,
     /// Write the decrypted protocol messages to this pcap file (one record per hub Envelope and per shard packet: its 8-byte header and plain body).
     /// A name ending in `.pcapng` (or `.pcapng.zst`) makes it a pcapng, which also names the Iris version; any other a classic pcap.
     /// A path ending in `.zst` is written as zstd frames, one per write (see `--pcap-min-pages`), readable while the proxy runs.
-    #[arg(long, default_value = "iris.pcapng", env = "IRIS_PCAP")]
+    #[arg(long, default_value = "iris.pcapng")]
     pcap: PathBuf,
     /// Do not write the pcap.
     #[arg(long)]
@@ -193,7 +183,7 @@ struct Args {
     /// The pcap is written to disk once this many pages (of 4096 bytes) of records are waiting, and when the proxy stops
     /// (Ctrl+C, SIGTERM, or on Windows its window closing). 0 writes every record as it comes, to follow the file live. With a `.zst` pcap each write is one
     /// compressed frame, so a small value costs compression ratio.
-    #[arg(long, default_value_t = PCAP_MIN_PAGES, env = "IRIS_PCAP_MIN_PAGES")]
+    #[arg(long, default_value_t = PCAP_MIN_PAGES)]
     pcap_min_pages: usize,
 }
 

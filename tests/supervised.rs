@@ -82,6 +82,23 @@ fn it_tells_where_it_listens_and_stops_with_its_input() {
 }
 
 #[test]
+fn it_takes_no_options_from_the_environment() {
+    let log = std::env::temp_dir().join(format!("iris-environment-{}.log", std::process::id()));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_iris"));
+    command
+        .env("IRIS_LOG", &log)
+        .env("IRIS_ENDPOINT", "localhost:1")
+        .env("IRIS_ENDPOINT_LISTEN", "127.0.0.1:0");
+    let mut iris = Iris::start_as(command, "127.0.0.1:0");
+    let ready = iris.event();
+    drop(iris.0.stdin.take());
+    iris.0.wait().unwrap();
+    let written = std::fs::remove_file(&log).is_ok();
+    assert_eq!(ready["endpoint"], json!([]));
+    assert!(!written);
+}
+
+#[test]
 fn it_can_be_a_command_of_another_program() {
     // Cargo puts the examples beside the program.
     let example = format!("examples/command{}", std::env::consts::EXE_SUFFIX);

@@ -1,5 +1,5 @@
 # Settings for `iris --config iris.toml`. Every option of `iris --help` can be here under its long name.
-# The command line and the IRIS_* environment variables come before this file.
+# The command line comes before this file.
 # Paths are relative to the directory Iris is started in.
 
 # The real servers.

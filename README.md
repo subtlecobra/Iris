@@ -32,7 +32,7 @@ target/release/iris --cert certs/server.crt --key certs/server.key \
   --hub <real hub host:port> --endpoint <real endpoint host:port> --pcap iris.pcapng.zst
 ```
 
-Run `iris --help` for every option; each also has an `IRIS_*` environment variable. You must make your own client
+Run `iris --help` for every option. Iris takes none from the environment. You must make your own client
 trust `certs/client.crt` and connect to Iris's addresses instead of the real ones: how depends on your setup and is
 yours to do. Never share `certs/` or a capture.
 
@@ -63,7 +63,7 @@ name = "limiter"
 config = { id = 45, limit = 3 }
 ```
 
-An option on the command line comes first, then its environment variable, then the file. Paths are relative to the directory
+An option on the command line comes before the file. Paths are relative to the directory
 Iris is started in.
 
 ## Plugins
