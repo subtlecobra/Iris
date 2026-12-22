@@ -1143,10 +1143,16 @@ pub fn run(kinds: Vec<PluginKind>) -> Result<(), String> {
 
 /// Runs the proxy as the command line says, until the system asks it to stop. As the first option, `--supervised` is for a
 /// program that starts this one (see the README).
+pub fn run_program(program: Program) -> Result<(), String> {
+    run_program_with(program, std::env::args_os().collect())
+}
+
+/// [`run_program`] with `argv` (the program's name first) in place of the command line: for a program in which Iris is one
+/// command of several, and which takes its own arguments out. Like `run_program` it ends the whole program when Iris is
+/// asked to stop, and for `--help`, `--version` or a wrong option.
 #[tokio::main]
-pub async fn run_program(program: Program) -> Result<(), String> {
+pub async fn run_program_with(program: Program, mut argv: Vec<OsString>) -> Result<(), String> {
     let stopped = stop_signal().map_err(|e| format!("stop signal handler: {e}"))?;
-    let mut argv: Vec<OsString> = std::env::args_os().collect();
     if argv.get(1).is_some_and(|first| first == supervised::OPTION) {
         argv.remove(1);
         return supervised::run(program, argv, stopped).await;

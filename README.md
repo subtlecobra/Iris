@@ -94,6 +94,8 @@ A new version of a plugin's file needs a restart.
 
 A program can also have Iris and plugins compiled in, with `iris::run`; the documentation at the top of `src/lib.rs` has a whole
 `main.rs`. One that does more than run the proxy uses `iris::start`, which returns once Iris listens and gives a handle to stop it.
+One in which the proxy is a command among others gives `iris::run_program_with` the arguments that are for Iris
+([`examples/command.rs`](examples/command.rs)).
 
 A program that starts Iris as a separate process passes `--supervised` as the first option. Iris then writes one JSON object
 a line to its standard output, and its log to the standard error:

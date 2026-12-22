@@ -3,6 +3,7 @@
 use std::{
     io::{BufRead, BufReader, Lines},
     net::TcpStream,
+    path::Path,
     process::{Child, ChildStdout, Command, Stdio},
 };
 
@@ -21,7 +22,12 @@ impl Drop for Iris {
 
 impl Iris {
     fn start(hub_listen: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_iris"))
+        Self::start_as(Command::new(env!("CARGO_BIN_EXE_iris")), hub_listen)
+    }
+
+    /// `command` with Iris's options after its own.
+    fn start_as(mut command: Command, hub_listen: &str) -> Self {
+        let mut child = command
             .args([
                 "--supervised",
                 "--no-pcap",
@@ -70,6 +76,19 @@ fn it_tells_where_it_listens_and_stops_with_its_input() {
     assert!(error["message"].as_str().unwrap().contains(&hub));
     assert!(!second.0.wait().unwrap().success());
 
+    drop(iris.0.stdin.take());
+    assert!(iris.0.wait().unwrap().success());
+    assert!(iris.1.next().is_none());
+}
+
+#[test]
+fn it_can_be_a_command_of_another_program() {
+    // Cargo puts the examples beside the program.
+    let example = format!("examples/command{}", std::env::consts::EXE_SUFFIX);
+    let mut command = Command::new(Path::new(env!("CARGO_BIN_EXE_iris")).with_file_name(example));
+    command.arg("--proxy");
+    let mut iris = Iris::start_as(command, "127.0.0.1:0");
+    assert_eq!(iris.event()["event"], "ready");
     drop(iris.0.stdin.take());
     assert!(iris.0.wait().unwrap().success());
     assert!(iris.1.next().is_none());
